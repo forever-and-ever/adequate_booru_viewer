@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use abv_contract::{Completion, TagPush, Target};
+use abv_contract::{Completion, TagPush, TagRowAction, Target};
 use adequate_booru_viewer::{
     index::Index,
     model::{Harvest, Kin, PostId, PostRecord, Rating, Tag, TagHint, TagKind},
@@ -99,6 +99,8 @@ fn suite(harness: &Harness<'_>) -> Result<()> {
     viewer_persists(harness)?;
     reset_durable_state(harness.testbed)?;
     native_effects(harness)?;
+    reset_durable_state(harness.testbed)?;
+    trail_walks(harness)?;
     reset_durable_state(harness.testbed)?;
     adoption::legacy_roots_adopted(harness)?;
     println!("abv acceptance passed under {}", harness.testbed.id());
@@ -418,6 +420,41 @@ fn viewer_persists(harness: &Harness<'_>) -> Result<()> {
             .is_ok_and(|text| !text.contains("[viewer]")))
     })?;
     restarted.terminate()
+}
+
+/// A tag name's click shows that tag alone and leaves the saved filter it
+/// left whole; Backspace walks back and Shift+Backspace forward.
+fn trail_walks(harness: &Harness<'_>) -> Result<()> {
+    let app = harness.launch(true)?;
+    let mut story = harness.story(&app)?;
+    let whole = |state: &Observation| {
+        state.filter == "harmless screenshot" && state.result_posts == FIXTURE_POSTS.len()
+    };
+    let alone = |state: &Observation| state.filter == "scratch" && state.result_posts == 1;
+    let _seeded = story.wait(Condition::new("saved filter shows every post", whole))?;
+    let panel = story.anchor(Target::Panel("active-filter"))?;
+    let (x, y) = panel.center();
+    let unfolded = story.session().click(x, y, Button::Primary)?;
+    let _unfolded = story.reaction(unfolded).next_frame()?;
+    let tile = story.anchor(Target::Tile(NEXT_POST))?;
+    let (x, y) = tile.center();
+    let _palette = story.session().click(x, y, Button::Secondary)?;
+    let name = story.anchor(Target::TagRow(TagRowAction::Name, "solo".into()))?;
+    let (x, y) = name.center();
+    let pivoted = story.session().click(x, y, Button::Primary)?;
+    let _pivot = story
+        .reaction(pivoted)
+        .until(Condition::new("solo shown alone", alone))?;
+    let _back = story
+        .key(Key::Backspace)?
+        .until(Condition::new("saved filter back, unrewritten", whole))?;
+    if let Some(artifacts) = harness.artifacts {
+        story.capture()?.save_png(artifacts.join("abv-trail.png"))?;
+    }
+    let _forward = story
+        .chord(Modifiers::SHIFT, Key::Backspace)?
+        .until(Condition::new("pivot retraced", alone))?;
+    app.terminate()
 }
 
 fn keyboard_contract(harness: &Harness<'_>) -> Result<()> {

@@ -516,7 +516,7 @@ impl Bayonet {
         self.open_full(&post);
     }
 
-    fn gallery_slot(&self) -> Option<usize> {
+    pub(super) fn gallery_slot(&self) -> Option<usize> {
         let current = self.viewer_post.as_ref()?.id;
         gallery_slot(&self.hit.posts, current, self.viewer_gallery_anchor)
     }
@@ -1085,10 +1085,7 @@ impl Bayonet {
             && ctx
                 .input(|input| exact_key_pressed(input, egui::Modifiers::NONE, egui::Key::Escape));
         if close || (self.viewer_gate == ViewerGate::Armed && clicked_outside) {
-            self.gallery_center = self
-                .gallery_slot()
-                .and_then(|slot| self.hit.posts.get(slot))
-                .map(|post| post.id);
+            self.gallery_center = self.foothold();
             self.viewer_post = None;
             self.viewer_gallery_anchor = None;
             self.viewer_result_seam = None;

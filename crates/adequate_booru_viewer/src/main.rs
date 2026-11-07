@@ -32,6 +32,7 @@ mod saved_filter_ui;
 mod tag_chroma;
 mod tag_menu;
 mod tag_palette;
+mod trail;
 mod witness;
 mod worker;
 

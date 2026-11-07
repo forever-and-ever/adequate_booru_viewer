@@ -101,6 +101,12 @@ within the active inspector panel; physical `Control+Tab` and
 the next Boolean group, and `Alt+Shift+G` selects the previous one. Completion
 suggestions retain local `Tab` and `Shift+Tab` while the tag entry owns them.
 
+Clicking a tag's name in a tag palette or the tag drawer shows that tag alone,
+under the active ratings. The crumbs in the active filter panel trace each such
+pivot and every filter you load; `Backspace` walks back along them and
+`Shift+Backspace` forward, as do the mouse's back and forward buttons, whenever
+no text entry has focus.
+
 `F9` conceals or reveals the Inspector. In the gallery, `PageUp` and `PageDown`
 move exactly one row and `Home` returns to the first row. The full viewer uses
 `T` for its tag drawer, `R` for the family tree, Left and Right for global

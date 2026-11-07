@@ -9,6 +9,7 @@ use std::{
 use crate::{
     date::DateRange,
     model::{Corpus, GalleryTopology, PostId, Query, QueryAtom, RatingClass, Sort, TagPolarity},
+    trail::Trail,
 };
 
 /// Small human-edited application configuration.
@@ -495,9 +496,10 @@ pub struct ViewerSession {
     pub result_horizon: usize,
 }
 
-/// Persistent workbench state (XDG state dir): the snapshot the app keeps of
-/// itself: scratch query, selections, sliders, folder collapse. Nothing here
-/// is user-authored; losing it must never lose user intent.
+/// Persistent workbench state (XDG state dir): selections, sliders, folder
+/// collapse, the trail. Its scratch query and the trail's unsaved queries are
+/// user-authored, yet any load fault decays the file to defaults: whatever
+/// must survive belongs in the filter library.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionState {
@@ -517,6 +519,7 @@ pub struct SessionState {
     pub viewer_tags_open: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer: Option<ViewerSession>,
+    pub trail: Trail,
 }
 
 impl Default for SessionState {
@@ -533,6 +536,7 @@ impl Default for SessionState {
             water: WaterMode::Wet,
             viewer_tags_open: false,
             viewer: None,
+            trail: Trail::default(),
         }
     }
 }
@@ -843,6 +847,7 @@ mod tests {
                 tree_focus: Some(PostId(43)),
                 result_horizon: 1_440,
             }),
+            trail: Trail::default(),
         };
         let text = toml::to_string_pretty(&session_state)?;
         let roundtrip = toml::from_str::<SessionState>(&text)?;

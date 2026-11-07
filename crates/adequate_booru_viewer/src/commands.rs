@@ -18,6 +18,8 @@ pub enum Edict {
     ToggleViewerFavorite,
     SaveViewerImage,
     CopyViewerImage,
+    Back,
+    Forward,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,8 +52,16 @@ const COPY_VIEWER_IMAGE: [Shortcut; 1] = [Shortcut::new(
     ShortcutModifiers::NONE,
     ShortcutKey::Character('C'),
 )];
+const BACK: [Shortcut; 1] = [Shortcut::new(
+    ShortcutModifiers::NONE,
+    ShortcutKey::Backspace,
+)];
+const FORWARD: [Shortcut; 1] = [Shortcut::new(
+    ShortcutModifiers::SHIFT,
+    ShortcutKey::Backspace,
+)];
 
-const EDICTS: [CommandSpec<Edict, Context>; 8] = [
+const EDICTS: [CommandSpec<Edict, Context>; 10] = [
     CommandSpec::new(
         Edict::FocusTagEntry,
         "query.focus_tag_entry",
@@ -118,6 +128,14 @@ const EDICTS: [CommandSpec<Edict, Context>; 8] = [
     )
     .with_detail("Copies the open image to the system clipboard.")
     .with_default_shortcuts(&COPY_VIEWER_IMAGE),
+    CommandSpec::new(Edict::Back, "trail.back", "Back", CommandScope::Global)
+        .with_detail("Returns to the previous filter or query; the mouse back button does the same.")
+        .with_default_shortcuts(&BACK),
+    CommandSpec::new(Edict::Forward, "trail.forward", "Forward", CommandScope::Global)
+        .with_detail(
+            "Retraces the filter or query you last went back from; the mouse forward button does the same.",
+        )
+        .with_default_shortcuts(&FORWARD),
 ];
 
 const COMPLETION_KEYS: [Shortcut; 2] = [
@@ -219,7 +237,12 @@ const QUERY_GESTURES: [GuideGesture; 3] = [
         &ENTER,
     ),
 ];
-const GALLERY_GESTURES: [GuideGesture; 5] = [
+const PIVOT: GuideGesture = GuideGesture::new(
+    "Show this tag alone",
+    "Click a tag's name in a tag palette or the tag drawer; the active ratings carry over.",
+    &[],
+);
+const GALLERY_GESTURES: [GuideGesture; 6] = [
     GuideGesture::new(
         "Open image",
         "Click a thumbnail to enter the full viewer.",
@@ -230,6 +253,7 @@ const GALLERY_GESTURES: [GuideGesture; 5] = [
         "Right-click a thumbnail to open its tag palette.",
         &[],
     ),
+    PIVOT,
     GuideGesture::new(
         "Adjust gallery density",
         "Use Control+wheel over the gallery, or focus the images-per-row control and use arrows.",
@@ -246,7 +270,7 @@ const GALLERY_GESTURES: [GuideGesture; 5] = [
         &RESULT_HOME,
     ),
 ];
-const IMAGE_NAVIGATION_GESTURES: [GuideGesture; 3] = [
+const IMAGE_NAVIGATION_GESTURES: [GuideGesture; 4] = [
     GuideGesture::new(
         "Navigate results",
         "Moves one item through the global result list, including while viewing a family member.",
@@ -257,6 +281,7 @@ const IMAGE_NAVIGATION_GESTURES: [GuideGesture; 3] = [
         "Alt+Left/Right moves across the current family level; Up/Down moves to the parent or first child.",
         &FAMILY_ARROWS,
     ),
+    PIVOT,
     GuideGesture::new(
         "Close viewer",
         "Returns to the gallery without disturbing the active query.",

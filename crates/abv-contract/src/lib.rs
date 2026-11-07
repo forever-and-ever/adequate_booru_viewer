@@ -17,7 +17,7 @@ pub fn product_directory() -> &'static str {
         .next()
         .unwrap_or(PRODUCT_IDENTIFIER)
 }
-pub const UI_FINGERPRINT: &str = "abv.ui/6";
+pub const UI_FINGERPRINT: &str = "abv.ui/7";
 /// Witness scope of the Filter Library's cabinet.
 pub const FILTER_CABINET: &str = "filters";
 
@@ -79,7 +79,9 @@ pub enum TagRowAction {
     Require,
     Exclude,
     Remove,
-    Definition,
+    /// The tag's name: hovering shows its definition, a click shows the tag
+    /// alone.
+    Name,
 }
 
 impl TagRowAction {
@@ -89,7 +91,7 @@ impl TagRowAction {
             Self::Require => "require",
             Self::Exclude => "exclude",
             Self::Remove => "remove",
-            Self::Definition => "definition",
+            Self::Name => "name",
         }
     }
 }

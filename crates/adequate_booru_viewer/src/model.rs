@@ -444,6 +444,39 @@ impl Query {
         paths[next].clone()
     }
 
+    /// `tag` alone under this query's rating constraint, so a pivot never
+    /// crosses the line the active filter draws between ratings.
+    pub fn pivot(&self, tag: Tag) -> Self {
+        let mut query = self.sift(QueryExpr::rates_only);
+        let _pushed = query.push_atom(&[], QueryAtom::Tag(tag), TagPolarity::Positive);
+        query
+    }
+
+    /// This query less its rating constraint.
+    pub fn unrated(&self) -> Self {
+        self.sift(|conjunct| !conjunct.rates_only())
+    }
+
+    /// The conjunction of the top-level conjuncts `keep` admits.
+    fn sift(&self, keep: impl Fn(&QueryExpr) -> bool) -> Self {
+        let conjuncts = match &self.root {
+            QueryExpr::Group { group } if group.op == BoolOp::And => group.children.as_slice(),
+            root => std::slice::from_ref(root),
+        };
+        let mut query = Self::from_root(QueryExpr::Group {
+            group: BoolGroup {
+                op: BoolOp::And,
+                children: conjuncts
+                    .iter()
+                    .filter(|&conjunct| keep(conjunct))
+                    .cloned()
+                    .collect(),
+            },
+        });
+        query.sort_atoms();
+        query
+    }
+
     pub fn polarity(&self, tag: &Tag) -> Option<TagPolarity> {
         self.atom_polarity(&QueryAtom::Tag(tag.clone()))
     }
@@ -591,6 +624,17 @@ impl QueryExpr {
             Self::Not { child } => child.to_text(),
         };
         if negated { format!("¬{text}") } else { text }
+    }
+
+    /// Whether this expression constrains ratings and nothing else.
+    fn rates_only(&self) -> bool {
+        match self {
+            Self::Atom { atom } => matches!(atom, QueryAtom::Rating(_)),
+            Self::Not { child } => child.rates_only(),
+            Self::Group { group } => {
+                !group.children.is_empty() && group.children.iter().all(Self::rates_only)
+            }
+        }
     }
 
     fn expr(&self, path: &[usize]) -> Option<&Self> {

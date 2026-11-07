@@ -142,6 +142,7 @@ impl Bayonet {
         );
         self.name_edit = edit;
         self.apply_saved_filter_actions(actions);
+        self.trail_row(ui);
     }
 
     fn query_panel(&mut self, ui: &mut egui::Ui) {

@@ -15,8 +15,8 @@ The objection that long scraping work must survive restart is correct. The app t
   and folders; user-owned product data, written independently and atomically
 - Session State: `ProjectDirs::state_dir()/slate.toml` (data dir fallback
   off Linux) — scratch query, active filter, sort, density, folder collapse,
-  and the open viewer's post/anchor/tree identity; the app's snapshot of
-  itself, free to decay to defaults
+  the trail, and the open viewer's post/anchor/tree identity; the app's
+  snapshot of itself, free to decay to defaults
 
 The durable database persists both directions:
 
@@ -81,7 +81,11 @@ Inspector's boolean-tree panel. One group is active; tag entry, autocomplete,
 and hover-palette mutations target that group. Group frames are color coded,
 selectable, nest arbitrarily, and expose `AND`/`OR`/`XOR`/`NOT` controls.
 Thumbnails expose tag mutation on hover (`-` inserts `NOT tag`, `+` inserts
-`tag`, `×` removes existing occurrences). Clicking a thumbnail opens a scaled
+`tag`, `×` removes existing occurrences). Clicking a tag's name pivots: the
+query becomes that tag under the old query's rating-only conjuncts, detached
+from any saved filter. Each pivot and each filter load leaves a cairn on the
+trail, a tree of the places the workbench has shown; back and forward walk it
+and an edit revises the cairn in place. Clicking a thumbnail opens a scaled
 full-image frame with copy and right-click-close.
 
 `Ctrl` + mouse-wheel scales the grid from half-size to triple-size. Danbooru currently exposes media variants named `180x180`, `360x360`, `720x720`, `sample`, and `original`; the viewer stores the 180/360/720 URLs when present and chooses the thumbnail bucket from the current tile edge. The full-image frame uses sample/original fallbacks.

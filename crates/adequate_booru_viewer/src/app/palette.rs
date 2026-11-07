@@ -4,6 +4,7 @@ enum TagStrike {
     Require(Tag),
     Exclude(Tag),
     Remove(Tag),
+    Pivot(Tag),
 }
 
 impl Bayonet {
@@ -12,6 +13,7 @@ impl Bayonet {
             self.tag_menu_rect = None;
             return;
         };
+        let source = post.id;
         let pos = tag_menu_pos(anchor, ctx.content_rect());
         let query = &self.query;
         let water = &mut self.water;
@@ -42,7 +44,7 @@ impl Bayonet {
             cuts.1 = area.response.rect;
         }
         for strike in strikes {
-            self.apply_tag_strike(strike);
+            self.apply_tag_strike(strike, source);
         }
     }
 
@@ -84,7 +86,7 @@ impl Bayonet {
             self.request_tag_definition(tag);
         }
         for strike in strikes {
-            self.apply_tag_strike(strike);
+            self.apply_tag_strike(strike, post.id);
         }
     }
 
@@ -397,7 +399,9 @@ impl Bayonet {
         groups
     }
 
-    fn apply_tag_strike(&mut self, strike: TagStrike) {
+    /// Applies a palette row's strike; a pivot stands on `source`, the post
+    /// whose tags the palette shows.
+    fn apply_tag_strike(&mut self, strike: TagStrike, source: PostId) {
         match strike {
             TagStrike::Require(tag) => {
                 self.add_atom(QueryAtom::Tag(tag), TagPolarity::Positive);
@@ -406,6 +410,7 @@ impl Bayonet {
                 self.add_atom(QueryAtom::Tag(tag), TagPolarity::Negative);
             }
             TagStrike::Remove(tag) => self.remove_atom(&QueryAtom::Tag(tag)),
+            TagStrike::Pivot(tag) => self.pivot(tag, source),
         }
     }
 
@@ -543,17 +548,24 @@ fn palette_body(
                             strikes.push(TagStrike::Exclude(tag.clone()));
                         }
                         ui.add_space(4.0);
-                        let response = ui.add(
-                            egui::Label::new(tag_chroma::text(tag.as_str(), *kind)).truncate(),
-                        );
+                        let response = ui
+                            .add(
+                                egui::Label::new(tag_chroma::text(tag.as_str(), *kind))
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         crate::witness_anchor!(
                             ui,
                             abv_contract::Target::TagRow(
-                                abv_contract::TagRowAction::Definition,
+                                abv_contract::TagRowAction::Name,
                                 tag.to_string().into()
                             ),
                             response.interact_rect
                         );
+                        if response.clicked() {
+                            strikes.push(TagStrike::Pivot(tag.clone()));
+                        }
                         let _tag = if let Some(definitions) = definitions {
                             if response.hovered() {
                                 *hovered_definition = Some(tag.clone());

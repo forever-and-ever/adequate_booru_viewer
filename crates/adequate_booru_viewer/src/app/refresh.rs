@@ -125,16 +125,7 @@ impl Bayonet {
         let candidates = hit.candidates;
         let tail = hit.tail;
         self.horizon_pending = hit.horizon < self.retrieval_horizon;
-        self.hit_cache.put(
-            HitKey::new(
-                &self.query,
-                self.filter_selection.corpus(),
-                self.sort,
-                self.date_range,
-                self.gallery,
-            ),
-            hit.clone(),
-        );
+        self.hit_cache.put(self.live_hit_key(), hit.clone());
         self.install_hit(hit);
         self.status = match tail {
             SearchTail::Open => format!(

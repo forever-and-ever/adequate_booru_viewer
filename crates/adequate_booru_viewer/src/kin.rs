@@ -137,27 +137,27 @@ impl Atlas {
     }
 
     pub fn root(&self, id: PostId) -> PostId {
-        let mut trail = [id.0; MAX_VALID_DEPTH + 1];
+        let mut ascent = [id.0; MAX_VALID_DEPTH + 1];
         let mut len = 1;
         let mut cursor = id;
         for _ in 0..MAX_VALID_DEPTH {
             let Some(parent) = self.parent(cursor) else {
                 return cursor;
             };
-            if trail[..len].contains(&parent.0) {
+            if ascent[..len].contains(&parent.0) {
                 return PostId(
-                    *trail[..len]
+                    *ascent[..len]
                         .iter()
                         .chain([&parent.0])
                         .min()
                         .unwrap_or(&id.0),
                 );
             }
-            trail[len] = parent.0;
+            ascent[len] = parent.0;
             len += 1;
             cursor = parent;
         }
-        self.root_slow(cursor, &trail[..len])
+        self.root_slow(cursor, &ascent[..len])
     }
 
     pub fn apply(&mut self, mutation: &Mutation) -> Result<()> {

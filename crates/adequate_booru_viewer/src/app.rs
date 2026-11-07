@@ -36,6 +36,7 @@ use crate::{
     },
     tag_palette,
     trace::startup,
+    trail::{CairnId, Trail},
     water::{Cut, Veil},
     worker::{AccountReadiness, BladeEpoch, Command, Event, Worker},
 };
@@ -47,6 +48,7 @@ mod palette;
 mod panels;
 mod refresh;
 mod scroll;
+mod trail;
 mod viewer;
 mod water;
 
@@ -265,6 +267,9 @@ pub struct Bayonet {
     filter_name_entry: String,
     name_edit: NameEdit,
     filter_selection: FilterSelection,
+    /// Every place the workbench has shown; here mirrors `filter_selection`
+    /// and `query`.
+    trail: Trail,
     filters: Bank,
     shelf_edit: Option<ShelfEdit>,
     entry_edit: Option<EntryEdit>,
@@ -283,6 +288,9 @@ pub struct Bayonet {
     /// Newest result snapshot held behind an interaction that must not reorder
     /// its live sequence.
     parked_hit: Option<(HitKey, SearchHit)>,
+    /// The arrival whose first answer replaces the open viewer's sequence
+    /// rather than parking behind it: the user asked for that sequence.
+    reseat: Option<HitKey>,
     retrieval_horizon: usize,
     horizon_pending: bool,
     /// A user filter/sort change is in flight; the next `commit_hit` thwacks the
@@ -338,6 +346,8 @@ pub struct Bayonet {
     gallery_columns: usize,
     gallery_scroll_offset: f32,
     gallery_center: Option<PostId>,
+    /// The first post of the gallery's middle visible row.
+    gallery_focus: Option<PostId>,
     /// Inspector panel-fold state written to the session-state file. Seeded
     /// from that file and updated whenever a panel is folded or unfolded.
     panel_folds: BTreeMap<String, bool>,
@@ -578,6 +588,9 @@ impl Bayonet {
                 query.clamp_group_path(&session_state.query.active_group)
             }
         };
+        let mut trail = std::mem::take(&mut session_state.trail);
+        trail.reconcile(|name| filters.taken(name));
+        trail.revise(filter_selection.clone(), query.clone());
         let hit_key = HitKey::new(
             &query,
             filter_selection.corpus(),
@@ -617,6 +630,7 @@ impl Bayonet {
             filter_name_entry: String::new(),
             name_edit: NameEdit::Idle,
             filter_selection,
+            trail,
             filters,
             shelf_edit: None,
             entry_edit: None,
@@ -633,6 +647,7 @@ impl Bayonet {
             hit_key,
             hit_cache: HitCache::default(),
             parked_hit: None,
+            reseat: None,
             retrieval_horizon,
             horizon_pending: false,
             thwack_pending: false,
@@ -675,6 +690,7 @@ impl Bayonet {
             gallery_columns: 1,
             gallery_scroll_offset: 0.0,
             gallery_center: None,
+            gallery_focus: None,
             panel_folds: session_state.panel_folds,
             panels: PanelNavigator::default(),
             guide: CommandGuide::default(),
@@ -788,7 +804,7 @@ impl Bayonet {
             } else {
                 commands::canon().route(&ctx, &[context], |edict| self.edict_status(edict))
             };
-            if let Some(dispatch) = dispatch {
+            if let Some(dispatch) = dispatch.or_else(|| self.thumb_dispatch(&ctx)) {
                 self.apply_edict(&ctx, dispatch);
             }
         }
@@ -883,6 +899,12 @@ impl Bayonet {
             {
                 CommandStatus::Disabled("the original media is unavailable")
             }
+            Edict::Back if self.trail.behind().is_none() => {
+                CommandStatus::Disabled("nothing to go back to")
+            }
+            Edict::Forward if self.trail.ahead().next().is_none() => {
+                CommandStatus::Disabled("nothing to go forward to")
+            }
             Edict::FocusTagEntry
             | Edict::NextQueryGroup
             | Edict::PreviousQueryGroup
@@ -890,7 +912,9 @@ impl Bayonet {
             | Edict::ToggleViewerTags
             | Edict::ToggleViewerFavorite
             | Edict::SaveViewerImage
-            | Edict::CopyViewerImage => CommandStatus::Enabled,
+            | Edict::CopyViewerImage
+            | Edict::Back
+            | Edict::Forward => CommandStatus::Enabled,
         }
     }
 
@@ -927,6 +951,17 @@ impl Bayonet {
             Edict::CopyViewerImage => {
                 if let Some(id) = self.viewer_post.as_ref().map(|post| post.id) {
                     self.copy_full(ctx, id);
+                }
+            }
+            Edict::Back => {
+                if let Some(to) = self.trail.behind() {
+                    self.retrace(to);
+                }
+            }
+            Edict::Forward => {
+                let next = self.trail.ahead().next();
+                if let Some(to) = next {
+                    self.retrace(to);
                 }
             }
         }
@@ -1021,6 +1056,7 @@ impl Bayonet {
     fn install_query_at(&mut self, query: Query, active_group: Vec<usize>) {
         let mut query = query;
         query.sort_atoms();
+        self.reseat = None;
         if self.filter_selection == FilterSelection::LocalFavorites && !query.is_empty() {
             self.filter_selection = FilterSelection::Scratch;
         }
@@ -1047,13 +1083,7 @@ impl Bayonet {
         // The key just changed, so any result deferred behind an open tag menu
         // was for the old key — drop it lest it commit stale when the menu closes.
         self.parked_hit = None;
-        let key = HitKey::new(
-            &self.query,
-            self.filter_selection.corpus(),
-            self.sort,
-            self.date_range,
-            self.gallery,
-        );
+        let key = self.live_hit_key();
         let Some(hit) = self.hit_cache.get(&key) else {
             return false;
         };
@@ -1063,14 +1093,9 @@ impl Bayonet {
     }
 
     fn install_hit(&mut self, hit: SearchHit) {
-        let key = HitKey::new(
-            &self.query,
-            self.filter_selection.corpus(),
-            self.sort,
-            self.date_range,
-            self.gallery,
-        );
-        if self.tag_menu.is_open() || self.viewer_post.is_some() {
+        let key = self.live_hit_key();
+        let reseat = self.reseat.take_if(|arrival| *arrival == key).is_some();
+        if !reseat && (self.tag_menu.is_open() || self.viewer_post.is_some()) {
             self.parked_hit = Some((key, hit));
             return;
         }
@@ -1222,35 +1247,16 @@ impl Bayonet {
         self.inscribe_durable_state();
     }
 
-    fn load_filter(&mut self, filter: SavedFilter) {
-        self.filter_selection = FilterSelection::Saved {
-            name: filter.name.clone(),
-        };
-        self.filter_name_entry.clear();
-        self.name_edit = NameEdit::Idle;
-        self.status = format!("active filter `{}`", filter.name);
-        self.install_query_at(filter.query, Vec::new());
-    }
-
-    fn load_local_favorites(&mut self) {
-        self.filter_selection = FilterSelection::LocalFavorites;
-        self.filter_name_entry.clear();
-        self.name_edit = NameEdit::Idle;
-        "active filter `favorites`".clone_into(&mut self.status);
-        self.install_query_at(Query::default(), Vec::new());
-        // The local bitmap is authoritative and already resident: stale
-        // non-favorites have no excuse to survive until the worker replies.
-        self.hit
-            .posts
-            .retain(|post| self.local_favorites.contains(post.id));
-    }
-
-    fn new_filter(&mut self) {
-        self.filter_selection = FilterSelection::Scratch;
-        self.filter_name_entry.clear();
-        self.name_edit = NameEdit::Idle;
-        "new unsaved filter".clone_into(&mut self.status);
-        self.install_query_at(Query::default(), Vec::new());
+    /// The key of the results the live query, corpus, sort, dates and topology
+    /// ask for.
+    fn live_hit_key(&self) -> HitKey {
+        HitKey::new(
+            &self.query,
+            self.filter_selection.corpus(),
+            self.sort,
+            self.date_range,
+            self.gallery,
+        )
     }
 
     fn rename_filter(&mut self) {
@@ -1279,6 +1285,7 @@ impl Bayonet {
         if !self.filters.rename(old, new.clone()) {
             return false;
         }
+        self.trail.rename(old, &new);
         if self.filter_selection.saved() == Some(old) {
             self.upsert_filter(new.clone(), self.query.clone());
             self.filter_selection = FilterSelection::Saved { name: new.clone() };
@@ -1301,26 +1308,11 @@ impl Bayonet {
         self.name_edit = NameEdit::Arming;
     }
 
-    fn clone_filter(&mut self, name: &FilterName) {
-        let Some(filter) = self.filters.get(name).cloned() else {
-            return;
-        };
-        let source = filter.name.clone();
-        let name = self.filters.spare_named(&source);
-        self.filters.adopt_beside(
-            &source,
-            SavedFilter::new(name.clone(), filter.query.clone()),
-        );
-        self.filter_selection = FilterSelection::Saved { name: name.clone() };
-        self.filter_name_entry.clear();
-        self.status = format!("cloned filter `{name}`");
-        self.install_query_at(filter.query, Vec::new());
-    }
-
     fn delete_filter(&mut self, name: &FilterName) {
         let Some(removed) = self.filters.remove(name) else {
             return;
         };
+        self.trail.reconcile(|name| self.filters.taken(name));
         if self.filter_selection.saved() == Some(&removed.name) {
             self.filter_selection = FilterSelection::Scratch;
         }
@@ -1792,9 +1784,12 @@ impl Bayonet {
         let mut visible_rows = 0..0;
         let arena = ui.max_rect();
         self.water.begin(crate::water::Domain::shelf(arena));
-        let centered = self
-            .gallery_center
-            .take()
+        // A center waits for the results that answer the live query: tiles
+        // left up while a re-query is in flight would misplace it.
+        let answered = self.hit_key == self.live_hit_key();
+        let centered = answered
+            .then(|| self.gallery_center.take())
+            .flatten()
             .and_then(|id| posts.iter().position(|post| post.id == id))
             .map(|slot| {
                 let row = slot / cols;
@@ -1845,6 +1840,9 @@ impl Bayonet {
             )
         );
         self.gallery_scroll_offset = scroll.state.offset.y;
+        self.gallery_focus = posts
+            .get(visible_rows.start.midpoint(visible_rows.end) * cols)
+            .map(|post| post.id);
         if posts.is_empty() {
             self.empty_gallery(ui, arena);
         } else {
@@ -2171,6 +2169,8 @@ impl Bayonet {
     /// value changed.
     fn inscribe_durable_state(&mut self) {
         self.sync_active_filter();
+        self.trail
+            .revise(self.filter_selection.clone(), self.query.clone());
         let configuration = self.configuration_projection();
         if let Err(error) = self.configuration.revise(|live| *live = configuration) {
             self.status = format!("configuration change failed: {error:#}");
@@ -2221,6 +2221,7 @@ impl Bayonet {
             water: self.water_mode,
             viewer_tags_open: self.viewer_tags_open,
             viewer: self.viewer_session(),
+            trail: self.trail.clone(),
         }
     }
 
