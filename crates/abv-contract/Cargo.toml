@@ -5,7 +5,7 @@ description = "Stable UI identity shared by ABV and its native acceptance storie
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-repository = "https://github.com/aoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoa/adequate_booru_viewer"
+repository = "https://github.com/forever-and-ever/adequate_booru_viewer"
 
 [dependencies]
 egui-tester-witness = "0.10.0"

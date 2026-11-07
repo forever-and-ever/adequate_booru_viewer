@@ -8,8 +8,8 @@ version.workspace = true
 autobins = false
 description = "a somewhat-adequate booru reference viewer: fast local boolean-tag search, GPU water UI"
 readme = "../../README.md"
-repository = "https://github.com/aoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoa/adequate_booru_viewer"
-homepage = "https://github.com/aoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoaoa/adequate_booru_viewer"
+repository = "https://github.com/forever-and-ever/adequate_booru_viewer"
+homepage = "https://github.com/forever-and-ever/adequate_booru_viewer"
 keywords = ["booru", "danbooru", "egui", "wgpu", "viewer"]
 categories = ["gui", "multimedia::images"]
 
