@@ -100,8 +100,8 @@ const SORT_HEAD_CAP: usize = 262_144;
 
 /// Cache of decoded posting bitmaps for the merged tables. Hot tags skip the
 /// redb chunk scan and roaring deserialization on every query; the merge loop
-/// evicts exactly the keys it rewrites. Pending (unmerged) deltas are applied
-/// on top after the cache, so reads stay exact.
+/// evicts exactly the keys it rewrites, under the cache epoch. Pending
+/// (unmerged) deltas are applied on top after the cache, so reads stay exact.
 ///
 /// FUTURE DIRECTION — the Lucene-grade design: move postings out of redb
 /// values into an mmap'd segment file in `CRoaring`'s *frozen* format
@@ -341,6 +341,13 @@ pub struct Index {
     sort_heads: Arc<Mutex<SortHeadVault>>,
     sort_keys: Arc<Mutex<SortKeyVault>>,
     favorite_ranks: Arc<Mutex<FavoriteRankVault>>,
+    /// Cache coherence. A writer commits and drops what it outdates from the
+    /// caches under this lock, then advances it. A snapshot opened under it
+    /// may read and fill the caches while it still names that snapshot; one
+    /// opened mid-commit bypasses them. Otherwise a fill decoded from an older
+    /// snapshot outlives the eviction meant to kill it, and the cache serves
+    /// that stale bitmap or record to every later reader.
+    epoch: Arc<Mutex<u64>>,
 }
 
 /// Write authority over a forged index. A sealed index has none, so no lane
@@ -440,7 +447,37 @@ impl Index {
             sort_heads: Arc::new(Mutex::new(SortHeadVault::default())),
             sort_keys: Arc::new(Mutex::new(SortKeyVault::default())),
             favorite_ranks: Arc::new(Mutex::new(FavoriteRankVault::default())),
+            epoch: Arc::new(Mutex::new(0)),
         }
+    }
+
+    /// Opens a read snapshot under the cache epoch, or, mid-commit, one that
+    /// bypasses the caches: it cannot tell which side of the commit it saw.
+    fn snapshot(&self, context: &'static str) -> Result<Snapshot<'_>> {
+        let epoch = try_lock(&self.epoch);
+        let tx = self.db.begin_read().context(context)?;
+        Ok(Snapshot {
+            tx,
+            warrant: Warrant {
+                epoch: &self.epoch,
+                opened: epoch.as_deref().copied(),
+            },
+        })
+    }
+
+    /// Commits `tx` and runs `outdate` on the caches it stales, both under the
+    /// cache epoch, then advances the epoch past every older snapshot.
+    fn commit_invalidating(
+        &self,
+        tx: redb::WriteTransaction,
+        context: &'static str,
+        outdate: impl FnOnce(),
+    ) -> Result<()> {
+        let mut epoch = lock(&self.epoch);
+        tx.commit().context(context)?;
+        outdate();
+        *epoch += 1;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -464,7 +501,7 @@ impl Index {
         if let Some(post) = lock(&self.records).get(id) {
             return Ok(Some(post));
         }
-        let tx = self.db.begin_read().context("begin post read")?;
+        let tx = self.snapshot("begin post read")?;
         let posts = tx.open_table(POSTS).context("open posts")?;
         let post = posts
             .get(u64::from(id.0))
@@ -472,7 +509,9 @@ impl Index {
             .map(|guard| decode_record(guard.value()))
             .transpose()?
             .filter(PostRecord::indexable);
-        if let Some(post) = &post {
+        if let Some(post) = &post
+            && let Some(_gate) = tx.warrant.gate()
+        {
             lock(&self.records).put(post.clone());
         }
         Ok(post)
@@ -707,7 +746,7 @@ impl Index {
     ) -> Result<SearchHit> {
         startup("index.search.enter");
         let dates = dates.normalized();
-        let tx = self.db.begin_read().context("begin index read")?;
+        let tx = self.snapshot("begin index read")?;
         startup("index.search.tx");
         let posts = tx.open_table(POSTS).context("open posts")?;
         let window = date_window(&posts, dates)?;
@@ -721,7 +760,7 @@ impl Index {
         let favorite_ranks = if local_favorites.is_empty() {
             None
         } else {
-            Some(self.favorite_ranks(&posts, local_favorites)?)
+            Some(self.favorite_ranks(&tx, &posts, local_favorites)?)
         };
         let available_favorites = favorite_ranks.as_ref().map_or_else(
             || Arc::clone(local_favorites),
@@ -785,7 +824,9 @@ impl Index {
         let mut hydrated = Vec::with_capacity(ids.len());
         for id in ids {
             let id = PostId(id);
-            if let Some(post) = lock(&self.records).get(id) {
+            if tx.warrant.reads()
+                && let Some(post) = lock(&self.records).get(id)
+            {
                 if post.indexable() {
                     hydrated.push(post);
                 }
@@ -800,7 +841,9 @@ impl Index {
                 // Records predating an admission ban wash out immediately;
                 // their next crawl removes the stale posting facts.
                 if post.indexable() {
-                    lock(&self.records).put(post.clone());
+                    if let Some(_gate) = tx.warrant.gate() {
+                        lock(&self.records).put(post.clone());
+                    }
                     hydrated.push(post);
                 }
             }
@@ -843,10 +886,13 @@ impl Index {
 
     fn favorite_ranks(
         &self,
+        tx: &Snapshot<'_>,
         posts: &impl redb::ReadableTable<u64, &'static [u8]>,
         source: &Arc<RoaringBitmap>,
     ) -> Result<Arc<FavoriteRanks>> {
-        if let Some(ranks) = lock(&self.favorite_ranks).get(source) {
+        if tx.warrant.reads()
+            && let Some(ranks) = lock(&self.favorite_ranks).get(source)
+        {
             return Ok(ranks);
         }
         let mut available = RoaringBitmap::new();
@@ -874,6 +920,9 @@ impl Index {
             score: score.into_iter().map(|(_, id)| id).collect(),
             fav_count: fav_count.into_iter().map(|(_, id)| id).collect(),
         };
+        let Some(_gate) = tx.warrant.gate() else {
+            return Ok(Arc::new(ranks));
+        };
         let mut vault = lock(&self.favorite_ranks);
         if let Some(raced) = vault.get(source) {
             return Ok(raced);
@@ -883,7 +932,7 @@ impl Index {
 
     fn favorite_ordered_ids(
         &self,
-        tx: &ReadTransaction,
+        tx: &Snapshot<'_>,
         posts: &impl redb::ReadableTable<u64, &'static [u8]>,
         candidate: &Option<Candidate>,
         favorite_ranks: Option<&FavoriteRanks>,
@@ -911,7 +960,7 @@ impl Index {
 
     fn post_ids(
         &self,
-        tx: &ReadTransaction,
+        tx: &Snapshot<'_>,
         posts: &impl redb::ReadableTable<u64, &'static [u8]>,
         candidate: &Option<Candidate>,
         sort: Sort,
@@ -951,7 +1000,7 @@ impl Index {
 
     fn ranked_ids(
         &self,
-        tx: &ReadTransaction,
+        tx: &Snapshot<'_>,
         sort: Sort,
         candidate: Option<&Candidate>,
         window: Option<DateWindow>,
@@ -978,8 +1027,10 @@ impl Index {
         }
     }
 
-    fn sort_head(&self, tx: &ReadTransaction, sort: Sort) -> Result<Arc<Vec<u32>>> {
-        if let Some(ids) = lock(&self.sort_heads).get(sort) {
+    fn sort_head(&self, tx: &Snapshot<'_>, sort: Sort) -> Result<Arc<Vec<u32>>> {
+        if tx.warrant.reads()
+            && let Some(ids) = lock(&self.sort_heads).get(sort)
+        {
             return Ok(ids);
         }
         let ids = Arc::new(match sort {
@@ -993,6 +1044,9 @@ impl Index {
             )?,
             Sort::Newest => unreachable!("newest has no sort-head cache"),
         });
+        let Some(_gate) = tx.warrant.gate() else {
+            return Ok(ids);
+        };
         let mut heads = lock(&self.sort_heads);
         if let Some(raced) = heads.get(sort) {
             return Ok(raced);
@@ -1003,7 +1057,7 @@ impl Index {
 
     fn local_sorted_ids(
         &self,
-        tx: &ReadTransaction,
+        tx: &Snapshot<'_>,
         bitmap: &RoaringBitmap,
         sort: Sort,
         window: Option<DateWindow>,
@@ -1020,7 +1074,7 @@ impl Index {
 
     fn favorite_ordered_family_ids(
         &self,
-        tx: &ReadTransaction,
+        tx: &Snapshot<'_>,
         posts: &impl redb::ReadableTable<u64, &'static [u8]>,
         atlas: &kin::Atlas,
         candidate: &Option<Candidate>,
@@ -1057,7 +1111,7 @@ impl Index {
 
     fn extend_family_page(
         &self,
-        tx: &ReadTransaction,
+        tx: &Snapshot<'_>,
         posts: &impl redb::ReadableTable<u64, &'static [u8]>,
         candidate: &Option<Candidate>,
         sort: Sort,
@@ -1098,7 +1152,7 @@ impl Index {
 
     fn extend_ranked_family_page(
         &self,
-        tx: &ReadTransaction,
+        tx: &Snapshot<'_>,
         sort: Sort,
         candidate: Option<&Candidate>,
         window: Option<DateWindow>,
@@ -1128,7 +1182,7 @@ impl Index {
 
     fn local_sorted_family_ids(
         &self,
-        tx: &ReadTransaction,
+        tx: &Snapshot<'_>,
         bitmap: &RoaringBitmap,
         atlas: &kin::Atlas,
         sort: Sort,
@@ -1168,8 +1222,10 @@ impl Index {
         Ok(finish_sorted_heap(heap))
     }
 
-    fn sort_keys(&self, tx: &ReadTransaction, sort: Sort) -> Result<Arc<Vec<u64>>> {
-        if let Some(keys) = lock(&self.sort_keys).get(sort) {
+    fn sort_keys(&self, tx: &Snapshot<'_>, sort: Sort) -> Result<Arc<Vec<u64>>> {
+        if tx.warrant.reads()
+            && let Some(keys) = lock(&self.sort_keys).get(sort)
+        {
             return Ok(keys);
         }
         let keys = Arc::new(match sort {
@@ -1179,6 +1235,9 @@ impl Index {
             Sort::FavCount => lane_sort_keys(&tx.open_table(FAV_POSTS).context("open fav_posts")?)?,
             Sort::Newest => unreachable!("newest has no dense sort-key cache"),
         });
+        let Some(_gate) = tx.warrant.gate() else {
+            return Ok(keys);
+        };
         let mut vault = lock(&self.sort_keys);
         if let Some(raced) = vault.get(sort) {
             return Ok(raced);
@@ -1248,7 +1307,7 @@ impl Index {
 
     fn candidate_set(
         &self,
-        tx: &ReadTransaction,
+        tx: &Snapshot<'_>,
         query: &Query,
         posts: &impl redb::ReadableTable<u64, &'static [u8]>,
         local_favorites: &Arc<RoaringBitmap>,
@@ -1290,6 +1349,7 @@ impl Index {
                     ratings: &rating_chunks,
                     pending: &pending,
                     vault: &self.vault,
+                    warrant: tx.warrant,
                     pattern_matches: &pattern_matches,
                     universe: None,
                 }
@@ -1309,12 +1369,8 @@ impl Scribe {
         let posts = posts.iter().collect::<Vec<_>>();
         let tx = self.begin_quick_write("begin index write")?;
         Self::absorb_into(&tx, &posts)?;
-        tx.commit().context("commit index write")?;
+        self.commit_outdating(tx, "commit index write", &posts)?;
         self.patch_tag_bank(&posts);
-        self.evict_records(&posts);
-        self.clear_sort_heads();
-        self.refresh_sort_keys(&posts);
-        self.invalidate_favorite_ranks(&posts);
         Ok(())
     }
 
@@ -1381,33 +1437,29 @@ impl Scribe {
                 kin::advance_backfill(&tx, before, true)?;
             }
         }
-        tx.commit().context("commit harvested index write")?;
+        self.commit_outdating(tx, "commit harvested index write", &posts)?;
         atlas.apply(&mutation)?;
         self.patch_tag_bank(&posts);
-        self.evict_records(&posts);
-        self.clear_sort_heads();
-        self.refresh_sort_keys(&posts);
-        self.invalidate_favorite_ranks(&posts);
         Ok(())
     }
 
-    fn evict_records(&self, posts: &[&PostRecord]) {
-        let mut records = lock(&self.records);
-        for post in posts {
-            records.evict(post.id);
-        }
-    }
-
-    fn clear_sort_heads(&self) {
-        lock(&self.sort_heads).clear();
-    }
-
-    fn refresh_sort_keys(&self, posts: &[&PostRecord]) {
-        lock(&self.sort_keys).refresh(posts);
-    }
-
-    fn invalidate_favorite_ranks(&self, posts: &[&PostRecord]) {
-        lock(&self.favorite_ranks).invalidate(posts);
+    /// Commits a write of `posts` and drops what it outdates from the caches.
+    fn commit_outdating(
+        &self,
+        tx: redb::WriteTransaction,
+        context: &'static str,
+        posts: &[&PostRecord],
+    ) -> Result<()> {
+        self.commit_invalidating(tx, context, || {
+            let mut records = lock(&self.records);
+            for post in posts {
+                records.evict(post.id);
+            }
+            drop(records);
+            lock(&self.sort_heads).clear();
+            lock(&self.sort_keys).refresh(posts);
+            lock(&self.favorite_ranks).invalidate(posts);
+        })
     }
 
     fn patch_tag_bank(&self, posts: &[&PostRecord]) {
@@ -1499,7 +1551,6 @@ impl Scribe {
                         apply_delta_chunks(&mut rating_chunks, &key.key, delta)?;
                     }
                 }
-                lock(&self.vault).evict(key.lane, &key.key);
             }
         }
         {
@@ -1510,7 +1561,12 @@ impl Scribe {
                     .with_context(|| format!("remove merged posting fact batch {seq}"))?;
             }
         }
-        tx.commit().context("commit posting fact merge")?;
+        self.commit_invalidating(tx, "commit posting fact merge", || {
+            let mut vault = lock(&self.vault);
+            for (key, _) in batch.groups() {
+                vault.evict(key.lane, &key.key);
+            }
+        })?;
         Ok(FactMerge {
             batches: pending.len(),
             bytes,
@@ -1757,6 +1813,7 @@ where
     ratings: &'a B,
     pending: &'a FactBatch,
     vault: &'a Mutex<Vault>,
+    warrant: Warrant<'a>,
     pattern_matches: &'a HashMap<TagPattern, Vec<Tag>>,
     universe: Option<RoaringBitmap>,
 }
@@ -1794,6 +1851,7 @@ where
                 self.tags,
                 self.pending,
                 self.vault,
+                self.warrant,
                 PostingLane::Tag,
                 tag.as_str(),
             )
@@ -1802,6 +1860,7 @@ where
                 self.ratings,
                 self.pending,
                 self.vault,
+                self.warrant,
                 PostingLane::Rating,
                 rating.key(),
             )
@@ -1817,6 +1876,7 @@ where
                         self.tags,
                         self.pending,
                         self.vault,
+                        self.warrant,
                         PostingLane::Tag,
                         tag.as_str(),
                     )?
@@ -2136,6 +2196,50 @@ fn tag_post_count(
     posting_count(chunks, pending, PostingLane::Tag, tag)
 }
 
+/// A read transaction and its right to the caches.
+struct Snapshot<'a> {
+    tx: ReadTransaction,
+    warrant: Warrant<'a>,
+}
+
+impl Deref for Snapshot<'_> {
+    type Target = ReadTransaction;
+
+    fn deref(&self) -> &ReadTransaction {
+        &self.tx
+    }
+}
+
+/// A snapshot's right to the caches: the epoch it opened under, if it opened
+/// clear of a commit.
+#[derive(Clone, Copy)]
+struct Warrant<'a> {
+    epoch: &'a Mutex<u64>,
+    opened: Option<u64>,
+}
+
+impl Warrant<'_> {
+    fn reads(self) -> bool {
+        self.opened.is_some()
+    }
+
+    /// Holds the epoch through one fill, unless a commit is in flight or has
+    /// landed since the snapshot opened.
+    fn gate(&self) -> Option<std::sync::MutexGuard<'_, u64>> {
+        let epoch = try_lock(self.epoch)?;
+        (Some(*epoch) == self.opened).then_some(epoch)
+    }
+}
+
+/// The lock if it is free; poison does not bar it.
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 fn lock<T>(vault: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match vault.lock() {
         Ok(guard) => guard,
@@ -2147,15 +2251,22 @@ fn read_posting_bitmap(
     chunks: &impl redb::ReadableTable<&'static str, &'static [u8]>,
     pending: &FactBatch,
     vault: &Mutex<Vault>,
+    warrant: Warrant<'_>,
     lane: PostingLane,
     key: &str,
 ) -> Result<BitmapCow> {
-    let cached = lock(vault).get(lane, key);
+    let cached = warrant
+        .reads()
+        .then(|| lock(vault).get(lane, key))
+        .flatten();
     let base = if let Some(base) = cached {
         base
     } else {
         let decoded = read_chunk_bitmap(chunks, key)?;
-        lock(vault).put(lane, key, decoded)
+        match warrant.gate() {
+            Some(_gate) => lock(vault).put(lane, key, decoded),
+            None => Arc::new(decoded),
+        }
     };
     if let Some(delta) = pending.group(lane, key) {
         let mut bitmap = (*base).clone();

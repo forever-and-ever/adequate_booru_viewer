@@ -553,3 +553,28 @@ fn harvest(post: PostRecord, parent: Option<u32>, has_children: bool) -> Harvest
         },
     }
 }
+
+/// A search whose snapshot predates a fact merge must not cache the posting it
+/// decoded: later snapshots no longer carry the folded facts, so the stale
+/// bitmap would hide every merged post for the rest of the session. The merge
+/// loop races a session's first search exactly so.
+#[test]
+fn early_snapshots_never_cache_merged_postings() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let index = Index::forge(&scratch.path().join("index.redb"))?;
+    index.absorb(&[post(1, 10, Rating::General, &["solo"])?])?;
+    let rated = Query::parse("rating:g");
+    let early = index.snapshot("early read")?;
+    let _merge = index.merge_pending_facts(FactMergeBudget {
+        batches: 16,
+        bytes: usize::MAX,
+    })?;
+    let posts = early.open_table(POSTS)?;
+    let favorites = Arc::new(RoaringBitmap::new());
+    let _early = index.candidate_set(&early, &rated, &posts, &favorites, Corpus::All)?;
+    assert_eq!(
+        ids(index.search(&rated, Sort::Newest, DateRange::default(), 10)?),
+        [1]
+    );
+    Ok(())
+}
