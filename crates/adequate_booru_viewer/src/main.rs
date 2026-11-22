@@ -9,7 +9,10 @@ macro_rules! witness_anchor {
         #[cfg(feature = "egui-test")]
         {
             let rect = $rect;
+            // A sizing pass lays out without settling or taking input: an
+            // anchor witnessed there would invite a click that cannot land.
             if rect.is_positive()
+                && !$ui.is_sizing_pass()
                 && let Some(name) = $name.wire()
             {
                 $crate::witness::anchor($ui, name, rect);
