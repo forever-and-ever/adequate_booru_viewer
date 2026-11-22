@@ -44,6 +44,7 @@ use crate::{
 mod bench;
 mod completion;
 mod loading;
+mod loupe;
 mod palette;
 mod panels;
 mod refresh;
@@ -52,6 +53,7 @@ mod trail;
 mod viewer;
 mod water;
 
+use loupe::{Loupe, Shards};
 use refresh::{AsyncPulse, PulseGate};
 use scroll::ThumbCruise;
 use viewer::{FullWait, ViewerGate};
@@ -332,6 +334,9 @@ pub struct Bayonet {
     viewer_restore: Option<ViewerSession>,
     viewer_view: ViewerView,
     viewer_drag: viewer::KinDrag,
+    /// The open image's magnification; none at fit.
+    viewer_loupe: Option<Loupe>,
+    viewer_shards: Shards,
     viewer_recoil: Option<Instant>,
     viewer_tree_zoom: f32,
     viewer_tree_pan: egui::Vec2,
@@ -479,6 +484,7 @@ impl Bayonet {
                 .map(|post| crate::witness::Viewer {
                     post: post.id.0,
                     painted: self.viewer_painted,
+                    loupe: self.viewer_loupe.map(Loupe::scale),
                 }),
             search: crate::witness::Search {
                 requested: self.refresh_serial,
@@ -676,6 +682,8 @@ impl Bayonet {
             viewer_restore: None,
             viewer_view: ViewerView::Image,
             viewer_drag: viewer::KinDrag::default(),
+            viewer_loupe: None,
+            viewer_shards: Shards::default(),
             viewer_recoil: None,
             viewer_tree_zoom: viewer::TREE_ZOOM_DEFAULT,
             viewer_tree_pan: egui::Vec2::ZERO,

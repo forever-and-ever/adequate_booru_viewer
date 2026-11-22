@@ -88,6 +88,15 @@ trail, a tree of the places the workbench has shown; back and forward walk it
 and an edit revises the cairn in place. Clicking a thumbnail opens a scaled
 full-image frame with copy and right-click-close.
 
+The full-image frame opens at fit, drawn from a display-sized derivative of the
+original. The loupe magnifies it from there to one screen pixel per original
+pixel: the wheel or a pinch scales about the pointer, a drag pans, and the
+frame grows to the screen before it crops. A magnified view is laid with
+shards, 512-texel squares cut on demand from the coarsest halving of the
+original that still out-resolves the screen, so neither GPU memory nor upload
+time grows with the original's size; the fit derivative stands in for a shard
+until it is cut.
+
 `Ctrl` + mouse-wheel scales the grid from half-size to triple-size. Danbooru currently exposes media variants named `180x180`, `360x360`, `720x720`, `sample`, and `original`; the viewer stores the 180/360/720 URLs when present and chooses the thumbnail bucket from the current tile edge. The full-image frame uses sample/original fallbacks.
 
 ## Future Boorus

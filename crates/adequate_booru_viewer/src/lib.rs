@@ -8,6 +8,7 @@ pub mod date;
 pub mod filter_expression;
 pub mod index;
 pub mod kin;
+pub mod media;
 pub mod model;
 pub mod posting;
 pub mod trace;

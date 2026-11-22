@@ -93,7 +93,7 @@ const EDICTS: [CommandSpec<Edict, Context>; 10] = [
         CommandScope::Context(Context::Viewer),
     )
     .with_detail(
-        "Opens the current image's family tree; right-clicking or wheeling down over the image does the same.",
+        "Opens the current image's family tree; right-clicking the image does the same.",
     )
     .with_default_shortcuts(&OPEN_VIEWER_TREE),
     CommandSpec::new(
@@ -270,7 +270,7 @@ const GALLERY_GESTURES: [GuideGesture; 6] = [
         &RESULT_HOME,
     ),
 ];
-const IMAGE_NAVIGATION_GESTURES: [GuideGesture; 4] = [
+const IMAGE_NAVIGATION_GESTURES: [GuideGesture; 5] = [
     GuideGesture::new(
         "Navigate results",
         "Moves one item through the global result list, including while viewing a family member.",
@@ -280,6 +280,11 @@ const IMAGE_NAVIGATION_GESTURES: [GuideGesture; 4] = [
         "Navigate family",
         "Alt+Left/Right moves across the current family level; Up/Down moves to the parent or first child.",
         &FAMILY_ARROWS,
+    ),
+    GuideGesture::new(
+        "Zoom image",
+        "Wheel or pinch over the image to zoom toward the pointer, up to the original's full resolution; drag to pan, and double-click to switch between fit and full resolution.",
+        &[],
     ),
     PIVOT,
     GuideGesture::new(

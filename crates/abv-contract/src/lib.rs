@@ -17,7 +17,7 @@ pub fn product_directory() -> &'static str {
         .next()
         .unwrap_or(PRODUCT_IDENTIFIER)
 }
-pub const UI_FINGERPRINT: &str = "abv.ui/7";
+pub const UI_FINGERPRINT: &str = "abv.ui/8";
 /// Witness scope of the Filter Library's cabinet.
 pub const FILTER_CABINET: &str = "filters";
 

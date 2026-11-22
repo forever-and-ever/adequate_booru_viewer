@@ -29,7 +29,6 @@ mod controls;
 mod favorites;
 mod filter_bank;
 mod host;
-mod media;
 mod query_ui;
 mod saved_filter_ui;
 mod tag_chroma;
@@ -40,7 +39,7 @@ mod witness;
 mod worker;
 
 pub(crate) use adequate_booru_viewer::{
-    application_paths, date, filter_expression, index, kin, model, trace,
+    application_paths, date, filter_expression, index, kin, media, model, trace,
 };
 
 pub(crate) use brass_poolrooms::{chrome, water};

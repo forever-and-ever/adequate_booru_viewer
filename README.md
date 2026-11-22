@@ -113,7 +113,10 @@ move exactly one row and `Home` returns to the first row. The full viewer uses
 results, Alt+Left and Alt+Right for family peers, and Up and Down for the parent
 or first child. Inside the tree, plain arrows navigate the family and Alt+Left
 or Alt+Right returns to global-result navigation. `R`, Enter, or Escape returns
-to the selected image; Escape from the image closes the viewer. The guide is
+to the selected image; Escape from the image closes the viewer. Over the image,
+the wheel or a pinch zooms toward the pointer, from the fit up to one screen
+pixel per pixel of the original; a drag then pans, and a double-click switches
+between the fit and full resolution. The guide is
 modal: application commands and panel traversal remain dormant until it
 closes, then the prior focus target is restored.
 

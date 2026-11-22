@@ -35,12 +35,14 @@ mod active {
         pub tiles: Tiles,
     }
 
-    /// The open viewer's post, and whether its full image stands at rest:
-    /// drawn opaque, with no fade, recoil, or drag in flight.
+    /// The open viewer's post, whether its full image stands at rest (drawn
+    /// opaque, with no fade, recoil, drag, or uncut shard in flight), and its
+    /// loupe's screen pixels per raster pixel.
     #[derive(Clone, Copy, Serialize)]
     pub struct Viewer {
         pub post: u32,
         pub painted: bool,
+        pub loupe: Option<f32>,
     }
 
     /// The serial of the newest search the gallery requested, and of the

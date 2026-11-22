@@ -1,3 +1,4 @@
+use super::loupe::Easel;
 use super::*;
 
 const GUTTER: f32 = 8.0;
@@ -20,7 +21,7 @@ const VIEWER_ID: &str = "full-viewer";
 const FULL_RECENT_CAPACITY: usize = 5;
 /// Content inset which leaves roughly eight visible points after egui's
 /// six-point window frame margin is added.
-const VIEWER_FIT_MARGIN: f32 = 14.0;
+pub(super) const VIEWER_FIT_MARGIN: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct KinDrag {
@@ -458,6 +459,7 @@ impl Bayonet {
         self.viewer_gate = ViewerGate::Fresh;
         self.viewer_view = ViewerView::Image;
         self.viewer_drag = KinDrag::default();
+        self.set_loupe(None);
         self.viewer_recoil = None;
         self.viewer_tree_zoom = TREE_ZOOM_DEFAULT;
         self.viewer_tree_pan = egui::Vec2::ZERO;
@@ -665,6 +667,7 @@ impl Bayonet {
         self.viewer_result_seam = None;
         self.viewer_view = ViewerView::Image;
         self.viewer_drag = KinDrag::default();
+        self.set_loupe(None);
         self.viewer_recoil = None;
         self.viewer_tag_groups = None;
         if let Some(tree) = &mut self.viewer_family {
@@ -928,9 +931,18 @@ impl Bayonet {
         let tags = self.viewer_tags_open && view == ViewerView::Image;
         let gutter = if tags { GUTTER } else { 0.0 };
         let drawer = if tags { TAG_MENU_WIDTH + gutter } else { 0.0 };
+        let easel = Easel::new(
+            &post,
+            self.full.get(&post.id),
+            self.full_rgba.get(&post.id),
+            screen.size(),
+            drawer,
+            ctx.pixels_per_point(),
+        );
         let image_box = match view {
             ViewerView::Image => {
-                full_image_box(&post, self.full.get(&post.id), screen.size(), drawer)
+                self.set_loupe(easel.settle(self.viewer_loupe));
+                easel.view(self.viewer_loupe)
             }
             ViewerView::Tree => egui::vec2(screen.width() * 0.88, screen.height() * 0.82),
         };
@@ -949,7 +961,9 @@ impl Bayonet {
         let window = egui::Window::new(VIEWER_ID)
             .id(egui::Id::new(VIEWER_ID))
             .title_bar(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            // Placed outright: an anchor centers by the size of the frame
+            // before, and the loupe resizes the window as it scales.
+            .fixed_pos(screen.center() - window_size * 0.5)
             .frame(window_frame)
             .fixed_size(window_size)
             .collapsible(false)
@@ -999,29 +1013,54 @@ impl Bayonet {
                                         image_box,
                                         egui::Sense::CLICK | egui::Sense::DRAG,
                                     );
-                                    let (drag, drag_step) = self.drag_kin(ctx, &response, kin_nav);
-                                    let uv = egui::Rect::from_min_max(
-                                        egui::Pos2::ZERO,
-                                        egui::pos2(1.0, 1.0),
-                                    );
+                                    let loupe = self.viewer_loupe;
+                                    // A magnified image pans under the hand;
+                                    // only the fit sits in the kin gate.
+                                    let (drag, drag_step) = if loupe.is_some() {
+                                        self.viewer_drag = KinDrag::default();
+                                        (egui::Vec2::ZERO, None)
+                                    } else {
+                                        self.drag_kin(ctx, &response, kin_nav)
+                                    };
+                                    let image = easel.image(rect, loupe, ctx.pixels_per_point());
                                     let image = egui::Rect::from_center_size(
-                                        rect.center(),
-                                        rect.size() * recoil,
+                                        rect.center() + (image.center() - rect.center()) * recoil,
+                                        image.size() * recoil,
                                     )
                                     .translate(drag);
-                                    let _image = ui.painter().with_clip_rect(rect).image(
-                                        texture_id,
-                                        image,
-                                        uv,
-                                        egui::Color32::from_white_alpha(
-                                            (alpha * 255.0).round() as u8
-                                        ),
+                                    let tint = egui::Color32::from_white_alpha(
+                                        (alpha * 255.0).round() as u8,
                                     );
+                                    let painter = ui.painter().with_clip_rect(rect);
+                                    let cutting = if let Some((loupe, blade)) =
+                                        loupe.zip(self.full_rgba.get(&post.id))
+                                    {
+                                        self.viewer_shards.paint(
+                                            &painter,
+                                            blade,
+                                            texture_id,
+                                            image,
+                                            loupe.scale(),
+                                            tint,
+                                        )
+                                    } else {
+                                        let uv = egui::Rect::from_min_max(
+                                            egui::Pos2::ZERO,
+                                            egui::pos2(1.0, 1.0),
+                                        );
+                                        let _image = painter.image(texture_id, image, uv, tint);
+                                        false
+                                    };
+                                    if cutting {
+                                        ctx.request_repaint();
+                                    }
                                     #[cfg(feature = "egui-test")]
                                     {
                                         self.viewer_painted = alpha >= 1.0
                                             && recoil >= 1.0
                                             && drag == egui::Vec2::ZERO
+                                            && !response.dragged()
+                                            && !cutting
                                             && ui.opacity() >= 1.0
                                             && !ui.is_sizing_pass();
                                     }
@@ -1042,12 +1081,8 @@ impl Bayonet {
                                     {
                                         self.rebuff_family_pullback(ctx, response.rect);
                                     }
-                                    if !inputs_blocked
-                                        && response.hovered()
-                                        && !response.dragged()
-                                        && wheel(ctx) < 0.0
-                                    {
-                                        let _opened = self.open_family_tree();
+                                    if !inputs_blocked {
+                                        self.steer_loupe(ctx, &response, &easel);
                                     }
                                     if let Some(step) = drag_step {
                                         self.navigate_kin(step);
@@ -1102,6 +1137,7 @@ impl Bayonet {
             self.viewer_family = None;
             self.viewer_view = ViewerView::Image;
             self.viewer_drag = KinDrag::default();
+            self.set_loupe(None);
             self.viewer_recoil = None;
             self.viewer_tree_zoom = TREE_ZOOM_DEFAULT;
             self.viewer_tree_pan = egui::Vec2::ZERO;
@@ -1327,19 +1363,6 @@ impl FullWait {
             .clamp(0.0, 1.0);
         smooth(t)
     }
-}
-
-fn full_image_box(
-    post: &PostRecord,
-    texture: Option<&TextureHandle>,
-    screen: egui::Vec2,
-    reserved_width: f32,
-) -> egui::Vec2 {
-    let bounds = egui::vec2(
-        (screen.x - VIEWER_FIT_MARGIN * 2.0 - reserved_width).max(64.0),
-        (screen.y - VIEWER_FIT_MARGIN * 2.0 - VIEWER_CHROME).max(64.0),
-    );
-    contain_native(stable_image_size(post, texture), bounds)
 }
 
 fn viewer_texture_bound(ctx: &egui::Context) -> [u32; 2] {
@@ -1589,23 +1612,6 @@ fn place_branch(
     let y = level as f32 * (tile + gap_y) + tile * 0.5;
     let _old = centers.insert(id, egui::vec2(x, y));
     x
-}
-
-fn wheel(ctx: &egui::Context) -> f32 {
-    ctx.input(|input| {
-        input
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
-                    egui::MouseWheelUnit::Point => delta.y,
-                    egui::MouseWheelUnit::Line => delta.y * 24.0,
-                    egui::MouseWheelUnit::Page => delta.y * 240.0,
-                }),
-                _ => None,
-            })
-            .sum()
-    })
 }
 
 /// Claim an unmodified wheel gesture before the nested scroll area can turn

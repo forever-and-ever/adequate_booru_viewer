@@ -1,19 +1,21 @@
 use std::{
     env,
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use abv_contract::{Completion, TagPush, TagRowAction, Target};
 use adequate_booru_viewer::{
     index::Index,
+    media,
     model::{Harvest, Kin, PostId, PostRecord, Rating, Tag, TagHint, TagKind},
 };
 use egui_demo::Showcase;
 use egui_tester::{
-    AppCommand, Application, ArtifactStem, Backend, Button, Condition, Error, Frame, Graphics, Key,
-    Modifiers, Motion, Network, PixelRegion, Probe, ReactionBudget, Result, Story, Testbed,
-    TestbedBuilder, WaylandConfig, WindowQuery, X11Config, demand,
+    AppCommand, Application, ArtifactStem, Backend, Button, Condition, Drag, Error, Frame,
+    Graphics, Key, Modifiers, Motion, Network, PixelRegion, Probe, ReactionBudget, Result, Story,
+    Testbed, TestbedBuilder, WaylandConfig, WindowQuery, X11Config, demand,
 };
 use serde::Deserialize;
 
@@ -44,6 +46,14 @@ const ACCEPTANCE_CONFIG: &[u8] = b"prefetch_on_hover = true\n\n\
     [danbooru.account]\nlogin = \"acceptance\"\napi_key_file = \"danbooru.token\"\n";
 const FILTER_LIBRARY: &[u8] = include_bytes!("../fixtures/filters.toml");
 const SESSION_STATE: &[u8] = include_bytes!("../fixtures/slate.toml");
+/// `TAIL_POST`'s original: a one-pixel checkerboard of two greys, which any
+/// scale but one screen pixel per pixel blends, around a red mark 95 pixels
+/// square.
+const LOUPE_ORIGINAL: &[u8] = include_bytes!("../fixtures/loupe.png");
+const LOUPE_SIZE: [u32; 2] = [2400, 1600];
+const LOUPE_GREYS: [u8; 2] = [40, 215];
+/// The mark's center along each axis of the original.
+const LOUPE_MARK: f32 = 0.6;
 
 fn main() -> Result<()> {
     match env::args().nth(1).as_deref() {
@@ -101,6 +111,8 @@ fn suite(harness: &Harness<'_>) -> Result<()> {
     native_effects(harness)?;
     reset_durable_state(harness.testbed)?;
     trail_walks(harness)?;
+    reset_durable_state(harness.testbed)?;
+    loupe_magnifies(harness)?;
     reset_durable_state(harness.testbed)?;
     adoption::legacy_roots_adopted(harness)?;
     println!("abv acceptance passed under {}", harness.testbed.id());
@@ -167,6 +179,7 @@ struct Observation {
 struct ViewerObservation {
     post: u32,
     painted: bool,
+    loupe: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -455,6 +468,105 @@ fn trail_walks(harness: &Harness<'_>) -> Result<()> {
         .chord(Modifiers::SHIFT, Key::Backspace)?
         .until(Condition::new("pivot retraced", alone))?;
     app.terminate()
+}
+
+/// The wheel magnifies the open image about the pointer until one screen
+/// pixel shows one pixel of the original, a drag carries the image with the
+/// pointer, and a double-click returns to the fit.
+fn loupe_magnifies(harness: &Harness<'_>) -> Result<()> {
+    let app = harness.launch(true)?;
+    let mut story = harness.story(&app)?;
+    let _posts = story.wait(Condition::new(
+        "seeded posts ready for the loupe",
+        |state: &Observation| state.result_posts == FIXTURE_POSTS.len(),
+    ))?;
+    let at = |loupe: Option<f32>| {
+        move |state: &Observation| {
+            state.viewer.is_some_and(|viewer| {
+                viewer.post == TAIL_POST && viewer.painted && viewer.loupe == loupe
+            })
+        }
+    };
+    let tile = story.anchor(Target::Tile(TAIL_POST))?;
+    let (x, y) = tile.center();
+    let opened = story.session().click(x, y, Button::Primary)?;
+    let _fit = story
+        .reaction(opened)
+        .until(Condition::new("original painted at fit", at(None)))?;
+    let fit = story.anchor(Target::ViewerImage)?.rect;
+    let along = |low: f32, high: f32| (low + (high - low) * LOUPE_MARK).round() as i16;
+    let mark = (along(fit[0], fit[2]), along(fit[1], fit[3]));
+    let _whole = story.scroll(mark, -8)?.until(Condition::new(
+        "one screen pixel per original pixel",
+        at(Some(1.0)),
+    ))?;
+    let view = story.anchor(Target::ViewerImage)?.rect;
+    let shows = |frame: &Frame, mark| pixel(frame, mark) == [255, 0, 0] && crisp(frame, view);
+    let frame = developed(&story, |frame| shows(frame, mark))?;
+    if let Some(artifacts) = harness.artifacts {
+        frame.save_png(artifacts.join("abv-loupe.png"))?;
+    }
+    demand(
+        pixel(&frame, mark) == [255, 0, 0],
+        "the wheel moved the marked point out from under the pointer",
+    )?;
+    demand(
+        crisp(&frame, view),
+        "the loupe blended the original's pixels",
+    )?;
+    let carried = (mark.0 - 150, mark.1 - 100);
+    let _panned = story
+        .drag_from(mark, carried, Drag::default())?
+        .until(Condition::new("panned loupe at rest", at(Some(1.0))))?;
+    let frame = developed(&story, |frame| shows(frame, carried))?;
+    demand(
+        pixel(&frame, carried) == [255, 0, 0],
+        "the drag did not carry the image with the pointer",
+    )?;
+    demand(
+        crisp(&frame, view),
+        "the panned loupe blended the original's pixels",
+    )?;
+    let _first = story.click_at(carried, Button::Primary)?.next_frame()?;
+    let _fit = story
+        .click_at(carried, Button::Primary)?
+        .until(Condition::new("double-click returned to the fit", at(None)))?;
+    app.terminate()
+}
+
+/// The screen once `shows` admits it, or as `WAIT` leaves it. A witnessed
+/// pass has been handed to the display server, which shows it a breath later:
+/// pixels that must match one are awaited, not taken at once.
+fn developed(story: &AbvStory<'_, '_>, shows: impl Fn(&Frame) -> bool) -> Result<Frame> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let frame = story.capture()?;
+        if shows(&frame) || Instant::now() >= deadline {
+            return Ok(frame);
+        }
+        thread::sleep(Duration::from_millis(16));
+    }
+}
+
+fn pixel(frame: &Frame, (x, y): (i16, i16)) -> [u8; 3] {
+    let at = (y as usize * frame.width() as usize + x as usize) * 4;
+    [frame.rgba()[at], frame.rgba()[at + 1], frame.rgba()[at + 2]]
+}
+
+/// Whether every pixel of `rect` shows exactly one pixel of the loupe
+/// original: a grey of the checkerboard or the mark's red.
+fn crisp(frame: &Frame, rect: [f32; 4]) -> bool {
+    let [left, top, right, bottom] = rect.map(|edge| edge.round() as i16);
+    (top + 2..bottom - 2).all(|y| {
+        (left + 2..right - 2).all(|x| {
+            let pixel = pixel(frame, (x, y));
+            pixel == [255, 0, 0] || LOUPE_GREYS.iter().any(|grey| pixel == [*grey; 3])
+        })
+    })
+}
+
+fn loupe_url() -> String {
+    format!("https://example.test/original-{TAIL_POST}.png")
 }
 
 fn keyboard_contract(harness: &Harness<'_>) -> Result<()> {
@@ -956,8 +1068,8 @@ fn seed(testbed: &Testbed) -> Result<()> {
                 rating: Rating::General,
                 score,
                 favs,
-                width: 640,
-                height: 480,
+                width: if id == TAIL_POST { LOUPE_SIZE[0] } else { 640 },
+                height: if id == TAIL_POST { LOUPE_SIZE[1] } else { 480 },
                 created_at: "2026-08-11T00:00:00Z".to_owned(),
                 tags: if completion {
                     next_tags.clone()
@@ -973,7 +1085,7 @@ fn seed(testbed: &Testbed) -> Result<()> {
                 thumb_360_url: None,
                 thumb_720_url: None,
                 large_url: None,
-                file_url: None,
+                file_url: (id == TAIL_POST).then(loupe_url),
             },
             kin: Kin {
                 id: PostId(id),
@@ -987,6 +1099,15 @@ fn seed(testbed: &Testbed) -> Result<()> {
         .map_err(|error| Error::Verdict {
             detail: format!("seed acceptance index: {error:#}"),
         })?;
+    let original = media::cache_path(Path::new(""), PostId(TAIL_POST), &loupe_url());
+    let _original = testbed.write_private(
+        format!(
+            "xdg/cache/{}/media/{}",
+            abv_contract::product_directory(),
+            original.display()
+        ),
+        LOUPE_ORIGINAL,
+    )?;
     let _effects = testbed.create_private_dir("effects")?;
     Ok(())
 }

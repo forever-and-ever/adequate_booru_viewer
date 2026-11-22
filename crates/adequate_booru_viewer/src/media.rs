@@ -2,6 +2,7 @@ use anyhow::{Context as _, Result, bail};
 use image::{ImageBuffer, ImageReader, Rgba, imageops::FilterType};
 use std::{
     io::Cursor,
+    ops::Range,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -48,6 +49,51 @@ impl RgbaBlade {
             size: [target_width as usize, target_height as usize],
             rgba: derivative.into_raw(),
         })
+    }
+
+    /// The raster's size after `level` halvings; a partial block at a far
+    /// edge still makes a texel.
+    pub fn level_size(&self, level: u32) -> [usize; 2] {
+        self.size.map(|edge| edge.div_ceil(1 << level))
+    }
+
+    /// Premultiplied RGBA for texels `x` by `y` of the raster halved `level`
+    /// times. A texel is the mean of the pixels its block holds, so a partial
+    /// block weighs only what exists. Both spans must lie within
+    /// [`Self::level_size`].
+    pub fn reduce(&self, level: u32, x: Range<usize>, y: Range<usize>) -> Vec<u8> {
+        let [width, height] = self.size;
+        let block = 1_usize << level;
+        let mut texels = Vec::with_capacity(x.len() * y.len() * 4);
+        let mut sums = vec![[0_u64; 4]; x.len()];
+        for ty in y {
+            sums.fill([0; 4]);
+            let rows = ty * block..((ty + 1) * block).min(height);
+            for sy in rows.clone() {
+                let row = &self.rgba[sy * width * 4..(sy + 1) * width * 4];
+                for (sum, tx) in sums.iter_mut().zip(x.clone()) {
+                    let columns = tx * block..((tx + 1) * block).min(width);
+                    for pixel in row[columns.start * 4..columns.end * 4].as_chunks::<4>().0 {
+                        let alpha = u64::from(pixel[3]);
+                        for (channel, value) in sum.iter_mut().zip(&pixel[..3]) {
+                            *channel += u64::from(*value) * alpha;
+                        }
+                        sum[3] += alpha;
+                    }
+                }
+            }
+            for (sum, tx) in sums.iter().zip(x.clone()) {
+                let pixels = (rows.len() * (((tx + 1) * block).min(width) - tx * block)) as u64;
+                let color = pixels * 255;
+                texels.extend([
+                    ((sum[0] + color / 2) / color) as u8,
+                    ((sum[1] + color / 2) / color) as u8,
+                    ((sum[2] + color / 2) / color) as u8,
+                    ((sum[3] + pixels / 2) / pixels) as u8,
+                ]);
+            }
+        }
+        texels
     }
 }
 
@@ -177,4 +223,62 @@ pub fn required_url(url: Option<&str>) -> Result<&str> {
         bail!("post has no media URL");
     };
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The loupe cuts shards span by span from every halving, partial blocks
+    /// at the far edges included. A flat raster must stay flat at each level,
+    /// and a span cut alone must match its place in the whole level: a slip
+    /// in the block arithmetic panics the UI thread or seams the image.
+    #[test]
+    fn reduced_spans_agree_with_their_level() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut roll = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for case in 0..300 {
+            let size = [1 + roll(37), 1 + roll(37)];
+            let mut rgba: Vec<u8> = (0..4).map(|_| roll(256) as u8).collect();
+            let flat = case % 2 == 0;
+            for at in 4..size[0] * size[1] * 4 {
+                rgba.push(if flat { rgba[at - 4] } else { roll(256) as u8 });
+            }
+            let blade = RgbaBlade {
+                id: PostId(1),
+                size,
+                rgba,
+            };
+            let level = roll(4) as u32;
+            let [width, height] = blade.level_size(level);
+            let whole = blade.reduce(level, 0..width, 0..height);
+            assert_eq!(whole.len(), width * height * 4);
+            if flat {
+                let tone = blade.reduce(0, 0..1, 0..1);
+                assert!(
+                    whole
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|texel| texel[..] == tone)
+                );
+            }
+            let left = roll(width);
+            let top = roll(height);
+            let x = left..left + 1 + roll(width - left);
+            let y = top..top + 1 + roll(height - top);
+            let part = blade.reduce(level, x.clone(), y.clone());
+            for (row, ty) in y.enumerate() {
+                assert_eq!(
+                    part[row * x.len() * 4..][..x.len() * 4],
+                    whole[(ty * width + x.start) * 4..][..x.len() * 4],
+                );
+            }
+        }
+    }
 }
