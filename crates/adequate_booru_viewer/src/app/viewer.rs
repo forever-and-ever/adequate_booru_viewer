@@ -185,6 +185,7 @@ fn viewer_title_bar(
     kin: KinNav,
     save: CommandStatus<'static>,
     copy: CommandStatus<'static>,
+    scale: Option<f32>,
 ) -> Vec<ViewerAction> {
     let mut actions = Vec::new();
     let _bar = egui::Frame::new()
@@ -194,6 +195,9 @@ fn viewer_title_bar(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let _row = ui.horizontal(|ui| {
+                // The row is as tall as its controls from the start, so the
+                // link ahead of them centers on the line the tally does.
+                ui.set_min_height(chrome::MechanismSize::Medium.side());
                 let link = ui.hyperlink_to(
                     chrome::TypeRole::Label.text(viewer_id_date(post)).strong(),
                     crate::booru::post_url(post.id),
@@ -313,6 +317,9 @@ fn viewer_title_bar(
                         }
                         // The tally takes what the controls leave and elides
                         // rather than running beneath them.
+                        let zoom = scale.map_or_else(String::new, |scale| {
+                            format!("  zoom {:.0}%", scale * 100.0)
+                        });
                         let _meta = ui.with_layout(
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
@@ -320,7 +327,7 @@ fn viewer_title_bar(
                                     egui::Label::new(
                                         chrome::TypeRole::Label
                                             .text(format!(
-                                                "score {}  fav {}",
+                                                "score {}  fav {}{zoom}",
                                                 post.score, post.favs
                                             ))
                                             .strong()
@@ -981,6 +988,7 @@ impl Bayonet {
                     kin_nav,
                     save,
                     copy,
+                    (view == ViewerView::Image).then(|| easel.scale(self.viewer_loupe)),
                 ) {
                     match action {
                         ViewerAction::Copy => self.copy_full(ctx, post.id),

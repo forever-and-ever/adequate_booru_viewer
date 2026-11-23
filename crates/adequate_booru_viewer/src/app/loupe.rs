@@ -37,8 +37,11 @@ pub(super) struct Easel {
     bounds: egui::Vec2,
     /// The image at fit, in points.
     fit: egui::Vec2,
-    /// Screen pixels per raster pixel at fit. A loupe lives strictly above
-    /// it, so an image the fit already shows pixel for pixel admits none.
+    /// Screen pixels per pixel of the original at fit.
+    grain: f32,
+    /// The scale a loupe lives strictly above: the grain once the original
+    /// is at hand to cut, out of reach until then. An image the fit already
+    /// shows pixel for pixel admits none.
     floor: f32,
 }
 
@@ -55,9 +58,21 @@ impl Easel {
             (screen.x - VIEWER_FIT_MARGIN * 2.0 - reserved_width).max(64.0),
             (screen.y - VIEWER_FIT_MARGIN * 2.0 - VIEWER_CHROME).max(64.0),
         );
-        let fit = contain_native(stable_image_size(post, texture), bounds);
-        let floor = raster.map_or(1.0, |blade| fit.x * pixels_per_point / blade.size[0] as f32);
-        Self { bounds, fit, floor }
+        let native = stable_image_size(post, texture);
+        let fit = contain_native(native, bounds);
+        let width = raster.map_or(native.x, |blade| blade.size[0] as f32);
+        let grain = fit.x * pixels_per_point / width;
+        Self {
+            bounds,
+            fit,
+            grain,
+            floor: if raster.is_some() { grain } else { 1.0 },
+        }
+    }
+
+    /// Screen pixels per pixel of the original under `loupe`.
+    pub(super) fn scale(&self, loupe: Option<Loupe>) -> f32 {
+        loupe.map_or(self.grain, Loupe::scale)
     }
 
     /// The whole image's size in points.
