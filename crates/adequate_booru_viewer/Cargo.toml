@@ -32,7 +32,7 @@ directories = "6.0.0"
 brass_poolrooms = "0.16.2"
 abv-contract = { path = "../abv-contract", version = "0.3.0" }
 egui = { version = "=0.36.1", default-features = false }
-eternalist-apps = "0.13.1"
+eternalist-apps = "0.15.2"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 memmap2 = "0.9.11"
 redb = "4.2.0"
