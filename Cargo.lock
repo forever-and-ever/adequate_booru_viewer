@@ -279,15 +279,15 @@ dependencies = [
 
 [[package]]
 name = "brass_foundry"
-version = "0.16.2"
+version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37433050d0ded5a04107a304e16be8ddfa9cd5c4b0fbfd5e4e259789ae82ab4a"
+checksum = "aa12777753450e0d3621e634c3e25771a4293b154645ba8165dfb3e069836605"
 
 [[package]]
 name = "brass_poolrooms"
-version = "0.16.2"
+version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e08beb60c0995a61bfa0df691d8e7448f4ec075ddadb73aeb83ec6b87fa874a"
+checksum = "0324e6ef0c87060df5f7cb4d3f38907d673e1f66444e92014464ac7995041088"
 dependencies = [
  "anyhow",
  "brass_foundry",
@@ -910,9 +910,9 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "eternalist-apps"
-version = "0.15.2"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21c30efc5c44307eb740babbe219229c1f9707c4a676acdec3d20e2056afb108"
+checksum = "bc416cdd9425771eb8a058a677d6074fade81ee8d06edff4cd205bf161686eba"
 dependencies = [
  "anyhow",
  "arboard",
