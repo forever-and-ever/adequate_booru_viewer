@@ -1240,6 +1240,9 @@ impl Bayonet {
                 continue;
             };
             let rect = egui::Rect::from_center_size(origin + center, egui::Vec2::splat(tile));
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
             let response = ui.interact(
                 rect,
                 ui.make_persistent_id(("family-tile", node.id)),
@@ -1252,7 +1255,7 @@ impl Bayonet {
             let plate = Plate::flat(rect);
             plate.paint(ui, response.hovered());
             if let Some(post) = &node.post {
-                match self.thumb(post, tile) {
+                match self.thumbs.request(post, tile, true) {
                     Some(ThumbLoad::Ready(texture)) => plate.paint_image(ui, post, &texture),
                     Some(ThumbLoad::Loading) => paint_tile_text(ui, plate.rect, "loading"),
                     Some(ThumbLoad::Fault) => paint_tile_text(ui, plate.rect, "fault"),

@@ -1115,7 +1115,7 @@ impl PostRecord {
             && self.blade_url().is_some()
     }
 
-    fn media_urls(&self) -> impl Iterator<Item = &str> {
+    pub fn media_urls(&self) -> impl Iterator<Item = &str> {
         [
             self.preview_url.as_deref(),
             self.thumb_360_url.as_deref(),
@@ -1144,6 +1144,10 @@ impl PostRecord {
     }
 
     pub fn thumb_url(&self, edge: f32) -> Option<&str> {
+        self.thumbnail(edge).map(|(_, url)| url)
+    }
+
+    pub fn thumbnail(&self, edge: f32) -> Option<(u32, &str)> {
         if edge > 390.0 {
             self.thumb_720_url
                 .as_deref()
@@ -1151,6 +1155,7 @@ impl PostRecord {
                 .or(self.preview_url.as_deref())
                 .or(self.large_url.as_deref())
                 .or(self.file_url.as_deref())
+                .map(|url| (720, url))
         } else if edge > 190.0 {
             self.thumb_360_url
                 .as_deref()
@@ -1158,8 +1163,9 @@ impl PostRecord {
                 .or(self.thumb_720_url.as_deref())
                 .or(self.large_url.as_deref())
                 .or(self.file_url.as_deref())
+                .map(|url| (360, url))
         } else {
-            self.blade_url()
+            self.blade_url().map(|url| (180, url))
         }
     }
 

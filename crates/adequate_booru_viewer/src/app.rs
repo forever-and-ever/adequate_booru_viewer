@@ -38,7 +38,7 @@ use crate::{
     trace::startup,
     trail::{CairnId, Trail},
     water::{Cut, Veil},
-    worker::{AccountReadiness, BladeEpoch, Command, Event, Worker},
+    worker::{AccountReadiness, Command, Event, Worker},
 };
 
 mod bench;
@@ -49,6 +49,7 @@ mod palette;
 mod panels;
 mod refresh;
 mod scroll;
+mod thumbnails;
 mod trail;
 mod viewer;
 mod water;
@@ -56,6 +57,7 @@ mod water;
 use loupe::{Loupe, Shards};
 use refresh::{AsyncPulse, PulseGate};
 use scroll::ThumbCruise;
+use thumbnails::Thumbnails;
 use viewer::{FullWait, ViewerGate};
 
 use completion::TagCompletion;
@@ -76,6 +78,7 @@ const RESULT_HORIZON_GROWTH: usize = 2;
 const MAX_RESTORED_RESULT_HORIZON: usize = 100_000;
 const RESULT_TAIL_MARGIN: usize = 120;
 const HIT_CACHE_LIMIT: usize = 24;
+const HIT_CACHE_POSTS: usize = INITIAL_RESULT_HORIZON * 8;
 const EVENT_DRAIN: DrainBudget = DrainBudget::new(12, Duration::from_millis(3));
 const AUTO_WARM_PAGES: u32 = 1;
 const DANBOORU_SEARCH_PAGE_LIMIT: u32 = 1_000;
@@ -298,10 +301,7 @@ pub struct Bayonet {
     /// A user filter/sort change is in flight; the next `commit_hit` thwacks the
     /// pool with energy set by how many tiles the new result actually replaces.
     thwack_pending: bool,
-    thumbs: HashMap<ThumbKey, TextureHandle>,
-    thumb_inflight: HashSet<ThumbKey>,
-    thumb_faults: HashSet<ThumbKey>,
-    thumb_epoch: BladeEpoch,
+    thumbs: Thumbnails,
     warm: WarmLedger,
     full: HashMap<PostId, TextureHandle>,
     full_rgba: HashMap<PostId, RgbaBlade>,
@@ -657,10 +657,7 @@ impl Bayonet {
             retrieval_horizon,
             horizon_pending: false,
             thwack_pending: false,
-            thumbs: HashMap::new(),
-            thumb_inflight: HashSet::new(),
-            thumb_faults: HashSet::new(),
-            thumb_epoch: BladeEpoch::ROOT,
+            thumbs: Thumbnails::default(),
             warm: WarmLedger::new(WarmKey::new(&query, sort)),
             full: HashMap::new(),
             full_rgba: HashMap::new(),
@@ -1043,7 +1040,6 @@ impl Bayonet {
         if self.date_range == dates {
             return;
         }
-        self.remember_hit();
         self.date_range = dates;
         self.reset_retrieval_horizon();
         // A `strike` is about to replace the tiles, so never blank to a loading
@@ -1053,7 +1049,7 @@ impl Bayonet {
         // and thwacks the pool by how much actually changed (set before the
         // restore, so a cache-hit commit reads it too).
         self.thwack_pending = true;
-        let _ = self.restore_hit();
+        self.restore_hit();
         self.inscribe_durable_state();
         if dates.active() {
             "date range active; upstream warm suspended".clone_into(&mut self.warm_status);
@@ -1068,7 +1064,6 @@ impl Bayonet {
         if self.filter_selection == FilterSelection::LocalFavorites && !query.is_empty() {
             self.filter_selection = FilterSelection::Scratch;
         }
-        self.remember_hit();
         self.active_group = query.clamp_group_path(&active_group);
         self.query = query;
         self.reset_retrieval_horizon();
@@ -1076,28 +1071,29 @@ impl Bayonet {
         // ones (or restore a cached hit) — no loading-card flash on a re-query;
         // `commit_hit` thwacks by how much actually changed.
         self.thwack_pending = true;
-        let _ = self.restore_hit();
+        self.restore_hit();
         let query = self.query.clone();
         self.align_warm(&query);
         self.inscribe_durable_state();
         self.strike(true, AUTO_WARM_PAGES);
     }
 
-    fn remember_hit(&mut self) {
-        self.hit_cache.put(self.hit_key.clone(), self.hit.clone());
-    }
-
-    fn restore_hit(&mut self) -> bool {
-        // The key just changed, so any result deferred behind an open tag menu
-        // was for the old key — drop it lest it commit stale when the menu closes.
+    fn restore_hit(&mut self) {
+        // The live key changed. Never commit the old menu's deferred answer.
         self.parked_hit = None;
         let key = self.live_hit_key();
-        let Some(hit) = self.hit_cache.get(&key) else {
-            return false;
-        };
-        self.retrieval_horizon = self.retrieval_horizon.max(hit.horizon);
-        self.commit_hit(key, hit);
-        true
+        let restored = self.hit_cache.take(&key);
+        if self.hit_key != key {
+            // The grid still needs its posts until the next query answers.
+            // Copy on departure, never on every background refresh.
+            self.hit_cache.put(&self.hit_key, &self.hit);
+        }
+        if let Some(hit) = restored {
+            self.commit_hit(key, hit);
+        } else if self.hit_key != key {
+            return;
+        }
+        self.retrieval_horizon = self.retrieval_horizon.max(self.hit.horizon);
     }
 
     fn install_hit(&mut self, hit: SearchHit) {
@@ -1121,26 +1117,10 @@ impl Bayonet {
             }
         }
         if posts_changed(&self.hit.posts, &hit.posts) {
-            self.advance_thumb_epoch();
+            self.reset_thumbs();
         }
         self.hit = hit;
         self.hit_key = key;
-        let mut live = self
-            .hit
-            .posts
-            .iter()
-            .map(|post| post.id)
-            .collect::<HashSet<_>>();
-        if let Some(tree) = &self.viewer_family {
-            live.extend(
-                tree.nodes
-                    .values()
-                    .filter_map(|node| node.post.as_ref().map(|post| post.id)),
-            );
-        }
-        self.thumbs.retain(|key, _| live.contains(&key.id));
-        self.thumb_faults.retain(|key| live.contains(&key.id));
-        self.prefetched.retain(|id| live.contains(id));
     }
 
     fn close_tag_menu(&mut self) {
@@ -1189,15 +1169,9 @@ impl Bayonet {
         self.request_refresh();
     }
 
-    fn advance_thumb_epoch(&mut self) {
-        self.thumb_epoch = self.thumb_epoch.advance();
-        self.thumb_inflight.clear();
+    fn reset_thumbs(&mut self) {
+        self.thumbs.reset();
         self.thumb_cruise = ThumbCruise::default();
-        if let Err(err) = self.worker.send(Command::CullBlades {
-            epoch: self.thumb_epoch,
-        }) {
-            self.status = format!("{err:#}");
-        }
     }
 
     fn add_atom(&mut self, atom: QueryAtom, polarity: TagPolarity) {
@@ -1686,18 +1660,14 @@ impl Bayonet {
                     self.nudge_refresh();
                     ctx.request_repaint();
                 }
-                Event::Blade { bucket, blade } => {
-                    self.install_blade(ctx, blade, None, BladeKind::Thumb(bucket));
-                }
-                Event::BladeFault { id, bucket, fault } => {
-                    let key = ThumbKey { id, bucket };
-                    let _was_inflight = self.thumb_inflight.remove(&key);
-                    let _faulted = self.thumb_faults.insert(key);
-                    self.status = fault;
+                Event::Blade { order, result } => {
+                    if let Some(fault) = self.thumbs.settle(ctx, &order, result) {
+                        self.status = fault;
+                    }
                     ctx.request_repaint();
                 }
                 Event::FullBlade { blade, display } => {
-                    self.install_blade(ctx, blade, display, BladeKind::Full);
+                    self.install_full_blade(ctx, blade, display);
                 }
                 Event::FullBladeFault { id, fault } => {
                     let _was_inflight = self.full_inflight.remove(&id);
@@ -1739,42 +1709,27 @@ impl Bayonet {
         }
     }
 
-    fn install_blade(
+    fn install_full_blade(
         &mut self,
         ctx: &egui::Context,
         blade: RgbaBlade,
         display: Option<RgbaBlade>,
-        kind: BladeKind,
     ) {
-        match kind {
-            BladeKind::Thumb(bucket) => {
-                let key = ThumbKey {
-                    id: blade.id,
-                    bucket,
-                };
-                let _was_inflight = self.thumb_inflight.remove(&key);
-                let _was_faulted = self.thumb_faults.remove(&key);
-                let _old = self.thumbs.insert(key, blade_texture(ctx, &blade, kind));
-            }
-            BladeKind::Full => {
-                let _was_inflight = self.full_inflight.remove(&blade.id);
-                let _was_waiting = self.full_wait.remove(&blade.id);
-                let _was_faulted = self.full_faults.remove(&blade.id);
-                // A superseded prediction may land after the viewer turns.
-                // Admit it only if prediction or actual viewing still protects
-                // it from immediate eviction.
-                if !self.full_residency.contains(&blade.id) && !self.full_recent.contains(&blade.id)
-                {
-                    return;
-                }
-                let texture_blade = display.as_ref().unwrap_or(&blade);
-                let _old_texture = self
-                    .full
-                    .insert(blade.id, blade_texture(ctx, texture_blade, kind));
-                let _old_born = self.full_loaded_at.insert(blade.id, Instant::now());
-                let _old_rgba = self.full_rgba.insert(blade.id, blade);
-            }
+        let _was_inflight = self.full_inflight.remove(&blade.id);
+        let _was_waiting = self.full_wait.remove(&blade.id);
+        let _was_faulted = self.full_faults.remove(&blade.id);
+        // A superseded prediction may land after the viewer turns.
+        // Admit it only if prediction or actual viewing still protects
+        // it from immediate eviction.
+        if !self.full_residency.contains(&blade.id) && !self.full_recent.contains(&blade.id) {
+            return;
         }
+        let texture_blade = display.as_ref().unwrap_or(&blade);
+        let _old_texture = self
+            .full
+            .insert(blade.id, blade_texture(ctx, texture_blade, "full"));
+        let _old_born = self.full_loaded_at.insert(blade.id, Instant::now());
+        let _old_rgba = self.full_rgba.insert(blade.id, blade);
         ctx.request_repaint();
     }
 
@@ -1898,7 +1853,7 @@ impl Bayonet {
         {
             self.tiles.visible += 1;
         }
-        match self.thumb(post, tile) {
+        match self.thumbs.request(post, tile, true) {
             Some(ThumbLoad::Ready(texture)) => {
                 plate.paint_image(ui, post, &texture);
                 #[cfg(feature = "egui-test")]
@@ -2033,41 +1988,6 @@ impl Bayonet {
         groups
     }
 
-    fn thumb(&mut self, post: &PostRecord, edge: f32) -> Option<ThumbLoad> {
-        let bucket = thumb_bucket(edge);
-        let key = ThumbKey {
-            id: post.id,
-            bucket,
-        };
-        if let Some(texture) = self.thumbs.get(&key).cloned() {
-            return Some(ThumbLoad::Ready(texture));
-        }
-        if self.thumb_faults.contains(&key) {
-            return Some(
-                self.resident_thumb(post.id)
-                    .map_or(ThumbLoad::Fault, ThumbLoad::Ready),
-            );
-        }
-        let arm = self.arm_thumb(post, edge);
-        if let Some(texture) = self.resident_thumb(post.id) {
-            return Some(ThumbLoad::Ready(texture));
-        }
-        match arm {
-            ThumbArm::Missing => None,
-            ThumbArm::Fault => Some(ThumbLoad::Fault),
-            ThumbArm::Armed | ThumbArm::Pending => Some(ThumbLoad::Loading),
-        }
-    }
-
-    /// Keeps geometry alive while a sharper raster tier is in flight. The
-    /// post's canonical aspect owns layout, so replacing this texture cannot
-    /// move an edge; it can only add detail.
-    fn resident_thumb(&self, id: PostId) -> Option<TextureHandle> {
-        [2, 1, 0]
-            .into_iter()
-            .find_map(|bucket| self.thumbs.get(&ThumbKey { id, bucket }).cloned())
-    }
-
     fn prefetch_scroll_thumbs(
         &mut self,
         ctx: &egui::Context,
@@ -2084,54 +2004,37 @@ impl Bayonet {
             dt,
             scan.row_height,
             scan.rows,
-            scan.visible_rows,
+            scan.visible_rows.clone(),
         ) else {
             return;
         };
-        let mut armed = 0;
-        for row in band {
-            let start = row * scan.cols;
-            let end = (start + scan.cols).min(posts.len());
-            for post in &posts[start..end] {
-                if armed >= THUMB_PREFETCH_BUDGET {
-                    return;
-                }
-                armed += usize::from(self.arm_thumb(post, scan.tile) == ThumbArm::Armed);
-            }
+        let backwards = band.end <= scan.visible_rows.start;
+        let start = band.start.saturating_mul(scan.cols).min(posts.len());
+        let end = band.end.saturating_mul(scan.cols).min(posts.len());
+        let band = &posts[start..end];
+        for slot in 0..band.len().min(THUMB_PREFETCH_BUDGET) {
+            let at = if backwards {
+                band.len() - 1 - slot
+            } else {
+                slot
+            };
+            let _queued = self.thumbs.request(&band[at], scan.tile, false);
         }
     }
 
-    fn arm_thumb(&mut self, post: &PostRecord, edge: f32) -> ThumbArm {
-        let bucket = thumb_bucket(edge);
-        let key = ThumbKey {
-            id: post.id,
-            bucket,
-        };
-        if self.thumbs.contains_key(&key) {
-            return ThumbArm::Pending;
+    fn dispatch_thumbs(&mut self, ctx: &egui::Context) {
+        for order in self.thumbs.plan() {
+            if let Err(err) = self.worker.send(Command::Blade(order.clone())) {
+                self.thumbs.retry(&order);
+                self.status = format!("{err:#}");
+                ctx.request_repaint_after(PREFETCH_DWELL);
+            }
         }
-        if self.thumb_faults.contains(&key) {
-            return ThumbArm::Fault;
-        }
-        if self.thumb_inflight.contains(&key) {
-            return ThumbArm::Pending;
-        }
-        let Some(url) = post.thumb_url(edge).map(ToOwned::to_owned) else {
-            return ThumbArm::Missing;
-        };
-        let _now_inflight = self.thumb_inflight.insert(key);
-        if let Err(err) = self.worker.send(Command::Blade {
-            epoch: self.thumb_epoch,
-            id: post.id,
-            bucket,
-            url: Some(url),
-        }) {
-            let _was_inflight = self.thumb_inflight.remove(&key);
-            let _faulted = self.thumb_faults.insert(key);
-            self.status = format!("{err:#}");
-            return ThumbArm::Fault;
-        }
-        ThumbArm::Armed
+        self.prefetched.retain(|id| {
+            self.thumbs.holds(*id)
+                || self.full_residency.contains(id)
+                || self.full_recent.contains(id)
+        });
     }
 
     fn zoom_tiles(&mut self, ctx: &egui::Context) {
@@ -2168,7 +2071,7 @@ impl Bayonet {
         self.images_per_row = (i32::from(self.images_per_row) + delta)
             .clamp(i32::from(MIN_IMAGES_PER_ROW), i32::from(MAX_IMAGES_PER_ROW))
             as u16;
-        self.advance_thumb_epoch();
+        self.reset_thumbs();
         self.inscribe_durable_state();
         ctx.request_repaint();
     }
@@ -2408,23 +2311,9 @@ impl WarmLedger {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BladeKind {
-    Thumb(u8),
-    Full,
-}
-
 enum ThumbLoad {
     Ready(TextureHandle),
     Loading,
-    Fault,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ThumbArm {
-    Armed,
-    Pending,
-    Missing,
     Fault,
 }
 
@@ -2435,25 +2324,6 @@ struct GridScan {
     rows: usize,
     visible_rows: std::ops::Range<usize>,
     offset: f32,
-}
-
-impl BladeKind {
-    fn texture_prefix(self) -> &'static str {
-        match self {
-            Self::Thumb(bucket) => match bucket {
-                0 => "post-180",
-                1 => "post-360",
-                _ => "post-720",
-            },
-            Self::Full => "full",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct ThumbKey {
-    id: PostId,
-    bucket: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -2512,27 +2382,32 @@ struct HitCache {
 }
 
 impl HitCache {
-    fn get(&mut self, key: &HitKey) -> Option<SearchHit> {
+    fn take(&mut self, key: &HitKey) -> Option<SearchHit> {
         let slot = self.slots.iter().position(|(found, _)| found == key)?;
-        let pair = self.slots.remove(slot);
-        let hit = pair.1.clone();
-        self.slots.insert(0, pair);
-        Some(hit)
+        Some(self.slots.remove(slot).1)
     }
 
-    fn put(&mut self, key: HitKey, hit: SearchHit) {
-        if hit.posts.is_empty() {
-            return;
-        }
-        if let Some(slot) = self.slots.iter().position(|(found, _)| found == &key) {
+    fn put(&mut self, key: &HitKey, hit: &SearchHit) {
+        if let Some(slot) = self.slots.iter().position(|(found, _)| found == key) {
             let old = self.slots.remove(slot);
-            if old.1.horizon > hit.horizon {
+            if old.1.horizon >= hit.horizon {
                 self.slots.insert(0, old);
                 return;
             }
         }
-        self.slots.insert(0, (key, hit));
-        self.slots.truncate(HIT_CACHE_LIMIT);
+        if hit.posts.is_empty() || hit.posts.len() > HIT_CACHE_POSTS {
+            return;
+        }
+        let mut remaining = HIT_CACHE_POSTS - hit.posts.len();
+        self.slots.truncate(HIT_CACHE_LIMIT - 1);
+        self.slots.retain(|(_, old)| {
+            if old.posts.len() > remaining {
+                return false;
+            }
+            remaining -= old.posts.len();
+            true
+        });
+        self.slots.insert(0, (key.clone(), hit.clone()));
     }
 
     fn clear(&mut self) {
@@ -2620,10 +2495,10 @@ fn swap_fraction(old: &[PostRecord], new: &[PostRecord]) -> f32 {
     changed as f32 / common as f32
 }
 
-fn blade_texture(ctx: &egui::Context, blade: &RgbaBlade, kind: BladeKind) -> TextureHandle {
+fn blade_texture(ctx: &egui::Context, blade: &RgbaBlade, kind: &str) -> TextureHandle {
     let image = ColorImage::from_rgba_unmultiplied(blade.size, &blade.rgba);
     ctx.load_texture(
-        format!("{}-{}", kind.texture_prefix(), blade.id),
+        format!("{kind}-{}", blade.id),
         image,
         TextureOptions::LINEAR,
     )
@@ -2784,14 +2659,6 @@ fn tile_edge(width: f32, columns: usize) -> f32 {
     ((width - gaps) / columns as f32).max(MIN_TILE_EDGE)
 }
 
-fn thumb_bucket(edge: f32) -> u8 {
-    if edge > 390.0 {
-        2
-    } else {
-        u8::from(edge > 190.0)
-    }
-}
-
 fn consume_wheel(ctx: &egui::Context) {
     ctx.input_mut(|input| {
         input
@@ -2862,6 +2729,7 @@ impl Bayonet {
         }
         self.retain_tag_menu(&ctx, menu_opened);
         self.full_frame(&ctx);
+        self.dispatch_thumbs(&ctx);
     }
 
     fn command_guide(&mut self, ui: &egui::Ui) {
@@ -2929,7 +2797,7 @@ mod state_tests {
     }
 
     #[test]
-    fn hit_cache_never_replaces_a_deep_horizon_with_a_shallow_one() {
+    fn hit_cache_prefers_deeper_views_and_evicts_whole_snapshots() {
         let mut query = Query::default();
         assert!(query.push_atom(
             &[],
@@ -2944,28 +2812,55 @@ mod state_tests {
             GalleryTopology::Ungrouped,
         );
         let mut cache = HitCache::default();
-        cache.put(
-            key.clone(),
-            SearchHit {
-                posts: vec![test_post(720)],
-                horizon: 720,
-                tail: SearchTail::Open,
-                ..SearchHit::default()
-            },
-        );
-        cache.put(
-            key.clone(),
-            SearchHit {
-                posts: vec![test_post(360)],
-                horizon: 360,
-                tail: SearchTail::Open,
-                ..SearchHit::default()
-            },
-        );
+        let snapshot = |n: usize| SearchHit {
+            posts: vec![test_post(n as u32); n],
+            horizon: n,
+            tail: SearchTail::Open,
+            ..SearchHit::default()
+        };
+        let depth = HIT_CACHE_POSTS / 2;
+        let deep = snapshot(depth);
+        cache.put(&key, &deep);
+        cache.put(&key, &snapshot(1));
+        let newer = HitKey {
+            sort: Sort::Newest,
+            ..key.clone()
+        };
+        cache.put(&newer, &deep);
+        let hit = cache.take(&key).expect("cached hit");
+        assert_eq!(hit.posts.len(), depth);
+        assert_eq!(hit.posts[0].id, PostId(depth as u32));
+        cache.put(&key, &snapshot(depth + 1));
+        assert!(cache.take(&newer).is_none());
+        cache.put(&newer, &snapshot(HIT_CACHE_POSTS + 1));
+        assert!(cache.take(&newer).is_none());
+        assert_eq!(cache.take(&key).expect("hot hit").horizon, depth + 1);
+    }
 
-        let hit = cache.get(&key).expect("cached hit");
-        assert_eq!(hit.horizon, 720);
-        assert_eq!(hit.posts[0].id, PostId(720));
+    #[test]
+    fn reversing_scroll_favors_the_row_seen_over_the_band_guessed() {
+        // Both sets got fresh timestamps in the same pass. Only one was shown.
+        let ctx = egui::Context::default();
+        let mut thumbs = Thumbnails::default();
+        let row = test_post(1);
+        let _ = thumbs.request(&row, 150.0, true);
+        for id in 2..2 + THUMB_PREFETCH_BUDGET as u32 {
+            let _ = thumbs.request(&test_post(id), 150.0, false);
+        }
+        for order in thumbs.plan() {
+            let blade = RgbaBlade {
+                id: order.upgrade().expect("live order").id,
+                size: [1, 1],
+                rgba: vec![255; 4],
+            };
+            assert!(thumbs.settle(&ctx, &order, Ok(blade)).is_none());
+        }
+        let _ = thumbs.request(&test_post(1000), 150.0, true);
+        let _ = thumbs.plan();
+        assert!(matches!(
+            thumbs.request(&row, 150.0, true),
+            Some(ThumbLoad::Ready(_))
+        ));
     }
 
     fn test_post(id: u32) -> PostRecord {

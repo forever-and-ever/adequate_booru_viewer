@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fmt::Write as _,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -47,14 +47,23 @@ const MERGE_IDLE_GAP: Duration = Duration::from_secs(2);
 const MAX_FAMILY_FETCHES: usize = 256;
 const FAMILY_POST_BATCH: usize = 100;
 
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub struct BladeEpoch(u64);
+/// Only the gallery owns a strong order. Neither the queue nor a decoder
+/// can keep an abandoned request alive or answer a later one for the same ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Thumbnail {
+    pub id: PostId,
+    pub side: u32,
+    pub url: Arc<str>,
+}
 
-impl BladeEpoch {
-    pub const ROOT: Self = Self(0);
+impl Thumbnail {
+    pub fn bytes(&self) -> usize {
+        (self.side as usize).pow(2) * 4
+    }
 
-    pub fn advance(self) -> Self {
-        Self(self.0.saturating_add(1))
+    fn decode(&self, media: &MediaCache) -> Result<RgbaBlade> {
+        let blade = media.blade(self.id, &self.url)?;
+        Ok(blade.downsample([self.side; 2]).unwrap_or(blade))
     }
 }
 
@@ -99,15 +108,7 @@ pub enum Command {
         id: PostId,
         tags: Vec<Tag>,
     },
-    Blade {
-        epoch: BladeEpoch,
-        id: PostId,
-        bucket: u8,
-        url: Option<String>,
-    },
-    CullBlades {
-        epoch: BladeEpoch,
-    },
+    Blade(Weak<Thumbnail>),
     FullBlade {
         id: PostId,
         url: Option<String>,
@@ -201,13 +202,8 @@ pub enum Event {
         post: Option<Box<PostRecord>>,
     },
     Blade {
-        bucket: u8,
-        blade: RgbaBlade,
-    },
-    BladeFault {
-        id: PostId,
-        bucket: u8,
-        fault: String,
+        order: Weak<Thumbnail>,
+        result: std::result::Result<RgbaBlade, String>,
     },
     FullBlade {
         blade: RgbaBlade,
@@ -609,24 +605,10 @@ impl Worker {
                     pages,
                 })
                 .context("send warm worker command"),
-            Command::Blade {
-                epoch,
-                id,
-                bucket,
-                url,
-            } => self
+            Command::Blade(order) => self
                 .media_tx
-                .try_send(MediaCommand::Blade {
-                    epoch,
-                    id,
-                    bucket,
-                    url,
-                })
-                .context("send media worker command"),
-            Command::CullBlades { epoch } => self
-                .media_tx
-                .try_send(MediaCommand::Cull { epoch })
-                .context("send media worker command"),
+                .try_send(MediaCommand::Blade(order))
+                .context("send thumbnail request"),
             Command::FullBlade {
                 id,
                 url,
@@ -729,15 +711,7 @@ enum WarmCommand {
 
 #[derive(Debug)]
 enum MediaCommand {
-    Blade {
-        epoch: BladeEpoch,
-        id: PostId,
-        bucket: u8,
-        url: Option<String>,
-    },
-    Cull {
-        epoch: BladeEpoch,
-    },
+    Blade(Weak<Thumbnail>),
     FullBlade {
         id: PostId,
         url: Option<String>,
@@ -1084,13 +1058,12 @@ fn warm_loop(booru: Danbooru, commands: Receiver<WarmCommand>, lane: &Lane) {
 
 fn media_dispatch(commands: Receiver<MediaCommand>, work: Sender<MediaCommand>, lane: &Lane) {
     let mut pending = VecDeque::new();
-    let mut epoch = BladeEpoch::ROOT;
-    while let Some(command) = next_media_command(&commands, &mut pending, &mut epoch) {
+    while let Some(command) = next_media_command(&commands, &mut pending) {
         if lane.shift().is_none() {
             return;
         }
         // The offer times out so a command waiting on a saturated pool returns
-        // to the queue and stays subject to epoch culling and reprioritization.
+        // to the queue and stays subject to cancellation and reprioritization.
         match work.send_timeout(command, MEDIA_OFFER_PATIENCE) {
             Ok(()) => {}
             Err(SendTimeoutError::Timeout(command)) => pending.push_front(command),
@@ -1105,17 +1078,16 @@ fn media_fetch_loop(media: MediaCache, work: Receiver<MediaCommand>, lane: &Lane
             return;
         }
         let event = match command {
-            MediaCommand::Blade {
-                id, bucket, url, ..
-            } => match required_url(url.as_deref()).and_then(|url| media.blade(id, url)) {
-                Ok(blade) => Event::Blade { bucket, blade },
-                Err(err) => Event::BladeFault {
-                    id,
-                    bucket,
-                    fault: format!("{err:#}"),
-                },
-            },
-            MediaCommand::Cull { .. } => continue,
+            MediaCommand::Blade(order) => {
+                let Some(job) = order.upgrade().map(|job| (*job).clone()) else {
+                    continue;
+                };
+                let result = job.decode(&media).map_err(|err| format!("{err:#}"));
+                if order.strong_count() == 0 {
+                    continue;
+                }
+                Event::Blade { order, result }
+            }
             MediaCommand::FullBlade {
                 id,
                 url,
@@ -1159,7 +1131,6 @@ fn save_media(media: &MediaCache, id: PostId, url: &str, path: PathBuf) -> Resul
 fn next_media_command(
     commands: &Receiver<MediaCommand>,
     pending: &mut VecDeque<MediaCommand>,
-    epoch: &mut BladeEpoch,
 ) -> Option<MediaCommand> {
     loop {
         if pending.is_empty() {
@@ -1170,13 +1141,9 @@ fn next_media_command(
                 .try_iter()
                 .take(MEDIA_PENDING_CAPACITY.saturating_sub(pending.len())),
         );
-        *epoch = pending
-            .iter()
-            .filter_map(MediaCommand::blade_epoch)
-            .max()
-            .unwrap_or(*epoch)
-            .max(*epoch);
-        pending.retain(|command| command.is_live(*epoch));
+        pending.retain(
+            |command| !matches!(command, MediaCommand::Blade(order) if order.strong_count() == 0),
+        );
         let full = pending
             .iter()
             .position(|command| matches!(command, MediaCommand::FullBlade { .. }));
@@ -1189,26 +1156,6 @@ fn next_media_command(
             .or_else(|| pending.pop_front())
         {
             return Some(command);
-        }
-    }
-}
-
-impl MediaCommand {
-    fn blade_epoch(&self) -> Option<BladeEpoch> {
-        match self {
-            Self::Blade { epoch, .. } => Some(*epoch),
-            Self::Cull { epoch } => Some(*epoch),
-            Self::FullBlade { .. } | Self::Save { .. } | Self::Prefetch { .. } => None,
-        }
-    }
-
-    fn is_live(&self, epoch: BladeEpoch) -> bool {
-        match self {
-            Self::Blade {
-                epoch: candidate, ..
-            } => *candidate >= epoch,
-            Self::Cull { .. } => false,
-            Self::FullBlade { .. } | Self::Save { .. } | Self::Prefetch { .. } => true,
         }
     }
 }
@@ -1396,26 +1343,20 @@ mod tests {
     }
 
     #[test]
-    fn media_queue_prioritizes_full_blades_and_culls_stale_epochs() -> Result<()> {
+    fn media_queue_prioritizes_full_blades_and_culls_abandoned_orders() -> Result<()> {
         let (tx, rx) = unbounded();
-        let stale = BladeEpoch::ROOT.advance();
-        let live = stale.advance();
-        tx.send(MediaCommand::Blade {
-            epoch: stale,
-            id: PostId(1),
-            bucket: 1,
-            url: None,
-        })
-        .context("send stale blade")?;
-        tx.send(MediaCommand::Cull { epoch: live })
-            .context("send cull")?;
-        tx.send(MediaCommand::Blade {
-            epoch: live,
-            id: PostId(2),
-            bucket: 1,
-            url: None,
-        })
-        .context("send live blade")?;
+        let order = || {
+            Arc::new(Thumbnail {
+                id: PostId(2),
+                side: 180,
+                url: "fixture".into(),
+            })
+        };
+        let live = order();
+        tx.send(MediaCommand::Blade(Arc::downgrade(&order())))
+            .context("send stale blade")?;
+        tx.send(MediaCommand::Blade(Arc::downgrade(&live)))
+            .context("send live blade")?;
         tx.send(MediaCommand::FullBlade {
             id: PostId(9),
             url: None,
@@ -1423,19 +1364,18 @@ mod tests {
         })
         .context("send full blade")?;
         let mut pending = VecDeque::new();
-        let mut epoch = BladeEpoch::ROOT;
-        let command = next_media_command(&rx, &mut pending, &mut epoch).context("media command")?;
+        let command = next_media_command(&rx, &mut pending).context("media command")?;
         let MediaCommand::FullBlade { id, .. } = command else {
             anyhow::bail!("expected full blade priority");
         };
         assert_eq!(id, PostId(9));
 
-        let command = next_media_command(&rx, &mut pending, &mut epoch).context("media command")?;
-        let MediaCommand::Blade { id, .. } = command else {
+        let command = next_media_command(&rx, &mut pending).context("media command")?;
+        let MediaCommand::Blade(order) = command else {
             anyhow::bail!("expected live blade after full blade");
         };
-        assert_eq!(id, PostId(2));
-        assert!(pending.is_empty(), "stale blade survived epoch culling");
+        assert!(order.ptr_eq(&Arc::downgrade(&live)));
+        assert!(pending.is_empty(), "abandoned order survived culling");
         Ok(())
     }
 }

@@ -263,11 +263,10 @@ impl Bayonet {
             for topology in GalleryTopology::ALL {
                 let button = controls::plate(ui, topology.label(), self.gallery == topology);
                 if button.clicked() && self.gallery != topology {
-                    self.remember_hit();
                     self.gallery = topology;
                     self.reset_retrieval_horizon();
                     self.thwack_pending = true;
-                    let _restored = self.restore_hit();
+                    self.restore_hit();
                     self.inscribe_durable_state();
                     self.strike(false, 0);
                 }
@@ -287,11 +286,10 @@ impl Bayonet {
                     button.interact_rect
                 );
                 if button.clicked() && self.sort != sort {
-                    self.remember_hit();
                     self.sort = sort;
                     self.reset_retrieval_horizon();
                     self.thwack_pending = true;
-                    let _restored = self.restore_hit();
+                    self.restore_hit();
                     self.inscribe_durable_state();
                     // Keep the current tiles up; the strike reorders them in
                     // place when its result lands (and thwacks by how much the
@@ -313,7 +311,7 @@ impl Bayonet {
         crate::witness::response(ui, abv_contract::Target::ImagesPerRow, &rail);
         self.water.rail(&rail);
         if rail.changed() {
-            self.advance_thumb_epoch();
+            self.reset_thumbs();
             self.inscribe_durable_state();
         }
         let prefetch =
