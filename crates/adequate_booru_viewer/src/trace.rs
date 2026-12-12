@@ -1,3 +1,3 @@
 pub fn startup(stage: &str) {
-    tracing::info!(target: "abv::startup", stage);
+    tracing::info!(target: "eternalist::abv::startup", stage);
 }

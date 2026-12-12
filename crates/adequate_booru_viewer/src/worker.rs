@@ -1,14 +1,14 @@
 use anyhow::{Context as _, Result};
 #[cfg(test)]
 use crossbeam_channel::unbounded;
-use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, bounded};
 use eternalist_apps::NativeWake;
 use roaring::RoaringBitmap;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fmt::Write as _,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ use crate::{
     booru::{Booru as _, Danbooru, DanbooruAccount, TagDefinition},
     configuration::{DanbooruAccountConfig, MirrorPolicy},
     date::DateRange,
-    index::{CacheStats, FactMergeBudget, Index, Scribe, TagSuggestion, Tenure},
+    index::{CacheStats, FactMergeBudget, Scribe, TagSuggestion, Tenure},
     kin::Backfill,
     media::{MediaCache, RgbaBlade, required_url},
     model::{
@@ -233,11 +233,26 @@ pub enum Event {
     Fault(String),
 }
 
-/// Event sender that also wakes the UI event loop while the window is focused.
-/// The bounded event channel becomes backpressure instead of a repaint clock
-/// while the application is in the background.
-#[derive(Clone)]
-pub struct Klaxon {
+/// A lane may hold an index handle during a local operation, never across
+/// a network request, rate limit or idle wait. Closing revokes all future
+/// acquisitions, including those of HTTP calls that outlive the join budget.
+struct Shift {
+    tenure: Tenure,
+    mirror: MirrorPolicy,
+    read_at: Instant,
+    write_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum Turn {
+    Backfill,
+    Read,
+    Write,
+}
+
+struct Lane {
+    shift: Mutex<Option<Shift>>,
+    changed: Condvar,
     tx: Sender<Event>,
     wake: NativeWake,
 }
@@ -245,17 +260,127 @@ pub struct Klaxon {
 /// How long status-grade events may pool before a repaint shows them.
 const MURMUR: Duration = Duration::from_millis(350);
 
-impl Klaxon {
-    fn send(&self, event: Event) {
-        let _sent = self.tx.send(event);
-        let _woken = self.wake.request_foreground_repaint();
+impl Lane {
+    fn shift(&self) -> MutexGuard<'_, Option<Shift>> {
+        self.shift.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// For events that only move status lines: foreground wakes coalesce, and
-    /// a background crawl cannot force a full repaint per page.
+    fn tenure(&self) -> Option<Tenure> {
+        self.shift().as_ref().map(|shift| shift.tenure.clone())
+    }
+
+    fn scribe(&self) -> Result<Scribe> {
+        let shift = self.shift();
+        let live = shift.as_ref().context("index retired")?;
+        live.tenure.scribe().cloned().context(SEALED)
+    }
+
+    fn set_mirror(&self, policy: MirrorPolicy) {
+        if let Some(shift) = self.shift().as_mut() {
+            shift.mirror = policy;
+            self.changed.notify_all();
+        }
+    }
+
+    fn await_flow(&self) -> bool {
+        self.changed
+            .wait_while(self.shift(), |state| {
+                state.as_ref().is_some_and(|shift| !shift.mirror.active())
+            })
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn rest(&self, gap: Duration) -> bool {
+        self.changed
+            .wait_timeout_while(self.shift(), gap, |shift| shift.is_some())
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .is_some()
+    }
+
+    fn turn(&self, turn: Turn) -> Result<()> {
+        let mut state = self.shift();
+        while let Some(shift) = state.as_mut() {
+            // Policy can change while a crawler waits for the shared rate gate.
+            if matches!(turn, Turn::Backfill) && !shift.mirror.active() {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            let (next, gap) = match turn {
+                Turn::Read | Turn::Backfill => (&mut shift.read_at, DANBOORU_READ_GAP),
+                Turn::Write => (&mut shift.write_at, DANBOORU_WRITE_GAP),
+            };
+            let now = Instant::now();
+            if *next <= now {
+                *next = now + gap;
+                return Ok(());
+            }
+            let rest = next.duration_since(now);
+            state = self
+                .changed
+                .wait_timeout(state, rest)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        anyhow::bail!("index retired")
+    }
+
+    fn defer_reads(&self, delay: Duration) {
+        if let Some(shift) = self.shift().as_mut() {
+            shift.read_at = shift.read_at.max(Instant::now() + delay);
+        }
+    }
+
+    fn send(&self, event: Event) {
+        if self.tx.send(event).is_ok() {
+            let _woken = self.wake.request_foreground_repaint();
+        }
+    }
+
     fn murmur(&self, event: Event) {
-        let _sent = self.tx.send(event);
-        let _woken = self.wake.request_foreground_repaint_after(MURMUR);
+        if self.tx.send(event).is_ok() {
+            let _woken = self.wake.request_foreground_repaint_after(MURMUR);
+        }
+    }
+}
+
+struct Crew {
+    lane: Arc<Lane>,
+    jobs: Vec<(thread::JoinHandle<()>, Receiver<()>)>,
+}
+
+impl Crew {
+    fn spawn(&mut self, job: impl FnOnce(&Lane) + Send + 'static) {
+        let lane = self.lane.clone();
+        let (running, done) = bounded(0);
+        let handle = thread::spawn(move || {
+            let _running = running;
+            job(&lane);
+        });
+        self.jobs.push((handle, done));
+    }
+}
+
+impl Drop for Crew {
+    fn drop(&mut self) {
+        let retired = self.lane.shift().take();
+        self.lane.changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (job, done) in self.jobs.drain(..) {
+            // Disconnect also acknowledges a panic. One shared deadline bounds
+            // shutdown even when every network slot is occupied.
+            if matches!(
+                done.recv_deadline(deadline),
+                Err(RecvTimeoutError::Disconnected)
+            ) {
+                let _joined = job.join();
+            }
+        }
+        drop(retired);
     }
 }
 
@@ -267,80 +392,46 @@ pub struct Worker {
     /// The lanes that absorb into the index; a sealed session spawns none.
     absorption: Option<Absorption>,
     rx: Receiver<Event>,
+    // Last: disconnect all commands and release blocked event sends before joining.
+    crew: Crew,
 }
 
 struct Absorption {
     warm_tx: Sender<WarmCommand>,
     account_tx: Option<Sender<AccountCommand>>,
-    mirror: MirrorValve,
 }
 
 const SEALED: &str = "the index is sealed read-only for this session";
 
 impl Absorption {
     fn spawn(
-        scribe: Scribe,
-        booru: &Danbooru,
-        read_gate: &RateGate,
-        events: &Klaxon,
-        mirror_policy: MirrorPolicy,
+        crew: &mut Crew,
+        booru: Danbooru,
         account_config: Option<DanbooruAccountConfig>,
         config_dir: &Path,
     ) -> (Self, AccountReadiness) {
         let (warm_tx, warm_rx) = bounded(WARM_COMMAND_CAPACITY);
-        let _warm = thread::spawn({
-            let (booru, scribe, gate, events) = (
-                booru.clone(),
-                scribe.clone(),
-                read_gate.clone(),
-                events.clone(),
-            );
-            move || warm_loop(booru, scribe, gate, warm_rx, events)
-        });
+        let warmer = booru.clone();
+        crew.spawn(move |lane| warm_loop(warmer, warm_rx, lane));
         let (account_tx, readiness) = match account_config {
             None => (None, AccountReadiness::Unconfigured),
             Some(config) => match DanbooruAccount::open(&config, config_dir) {
                 Ok(account) => {
                     let (account_tx, account_rx) = bounded(ACCOUNT_COMMAND_CAPACITY);
-                    let _account = thread::spawn({
-                        let (scribe, events) = (scribe.clone(), events.clone());
-                        move || account_loop(account, scribe, account_rx, events)
-                    });
+                    crew.spawn(move |lane| account_loop(account, account_rx, lane));
                     (Some(account_tx), AccountReadiness::Ready)
                 }
                 Err(error) => (None, AccountReadiness::Unavailable(format!("{error:#}"))),
             },
         };
-        let mirror = MirrorValve::new(mirror_policy);
-        let _kin = thread::spawn({
-            let (booru, scribe, gate, mirror, events) = (
-                booru.clone(),
-                scribe.clone(),
-                read_gate.clone(),
-                mirror.clone(),
-                events.clone(),
-            );
-            move || kin_loop(booru, scribe, gate, mirror, events)
-        });
-        let _crawl = thread::spawn({
-            let (booru, scribe, gate, mirror, events) = (
-                booru.clone(),
-                scribe.clone(),
-                read_gate.clone(),
-                mirror.clone(),
-                events.clone(),
-            );
-            move || crawl_loop(booru, scribe, gate, mirror, events)
-        });
-        let _merge = thread::spawn({
-            let events = events.clone();
-            move || merge_loop(scribe, events)
-        });
+        let kin = booru.clone();
+        crew.spawn(move |lane| kin_loop(kin, lane));
+        crew.spawn(move |lane| crawl_loop(booru, lane));
+        crew.spawn(merge_loop);
         (
             Self {
                 warm_tx,
                 account_tx,
-                mirror,
             },
             readiness,
         )
@@ -386,75 +477,51 @@ impl Worker {
         let (family_tx, family_rx) = bounded(FAMILY_COMMAND_CAPACITY);
         let (media_tx, media_rx) = bounded(MEDIA_COMMAND_CAPACITY);
         let (event_tx, event_rx) = bounded(EVENT_CAPACITY);
-        let event_tx = Klaxon {
-            tx: event_tx,
-            wake: NativeWake::from_context(&ctx),
+        let sealed = tenure.sealed();
+        let now = Instant::now();
+        let mut crew = Crew {
+            lane: Arc::new(Lane {
+                tx: event_tx,
+                wake: NativeWake::from_context(&ctx),
+                shift: Mutex::new(Some(Shift {
+                    tenure,
+                    mirror: mirror_policy,
+                    read_at: now,
+                    write_at: now,
+                })),
+                changed: Condvar::new(),
+            }),
+            jobs: Vec::new(),
         };
-        let refresh_events = event_tx.clone();
-        let refresh_index = Index::clone(&tenure);
-        let _refresh =
-            thread::spawn(move || refresh_loop(refresh_index, refresh_rx, refresh_events));
-        let read_gate = RateGate::new(DANBOORU_READ_GAP);
+        crew.spawn(move |lane| refresh_loop(refresh_rx, lane));
         let booru = Danbooru::new();
-        let family_booru = booru.clone();
-        let family_tenure = tenure.clone();
-        let family_gate = read_gate.clone();
-        let family_events = event_tx.clone();
-        let _family = thread::spawn(move || {
-            family_loop(
-                family_booru,
-                family_tenure,
-                family_gate,
-                family_rx,
-                family_events,
-            );
-        });
+        let family = booru.clone();
+        crew.spawn(move |lane| family_loop(family, family_rx, lane));
         let definition_tx = booru.tag_definitions().map(|_| {
             let (definition_tx, definition_rx) = bounded(DEFINITION_COMMAND_CAPACITY);
-            let definition_booru = booru.clone();
-            let definition_gate = read_gate.clone();
-            let definition_events = event_tx.clone();
-            let _definitions = thread::spawn(move || {
-                definition_loop(
-                    definition_booru,
-                    definition_gate,
-                    definition_rx,
-                    definition_events,
-                );
-            });
+            let definitions = booru.clone();
+            crew.spawn(move |lane| definition_loop(definitions, definition_rx, lane));
             definition_tx
         });
-        // One dispatcher keeps epoch culling and full-blade priority coherent;
-        // a small fetcher pool overlaps network latency so thumbnails land in
-        // parallel instead of one per round trip.
+        // One dispatcher keeps epoch culling and full-blade priority coherent.
         let (media_work_tx, media_work_rx) = bounded::<MediaCommand>(0);
-        let _media_dispatch = thread::spawn(move || media_dispatch(media_rx, media_work_tx));
+        crew.spawn(move |lane| media_dispatch(media_rx, media_work_tx, lane));
         for _ in 0..MEDIA_FETCHERS {
-            let fetch_cache = media.clone();
-            let fetch_events = event_tx.clone();
-            let fetch_work = media_work_rx.clone();
-            let _fetcher =
-                thread::spawn(move || media_fetch_loop(fetch_cache, fetch_work, fetch_events));
+            let cache = media.clone();
+            let work = media_work_rx.clone();
+            crew.spawn(move |lane| media_fetch_loop(cache, work, lane));
         }
-        let (absorption, account_readiness) = match tenure {
-            Tenure::Forged(scribe) => {
-                let (absorption, readiness) = Absorption::spawn(
-                    scribe,
-                    &booru,
-                    &read_gate,
-                    &event_tx,
-                    mirror_policy,
-                    account_config,
-                    &config_dir,
-                );
-                (Some(absorption), readiness)
-            }
-            Tenure::Sealed(_) => (
+        let (absorption, account_readiness) = if sealed {
+            (
                 None,
                 account_config.map_or(AccountReadiness::Unconfigured, |_| {
                     AccountReadiness::Unavailable(SEALED.to_owned())
                 }),
-            ),
+            )
+        } else {
+            let (absorption, readiness) =
+                Absorption::spawn(&mut crew, booru, account_config, &config_dir);
+            (Some(absorption), readiness)
         };
         (
             Self {
@@ -464,6 +531,7 @@ impl Worker {
                 media_tx,
                 absorption,
                 rx: event_rx,
+                crew,
             },
             account_readiness,
         )
@@ -602,32 +670,7 @@ impl Worker {
     }
 
     pub fn set_mirror_policy(&self, policy: MirrorPolicy) {
-        if let Some(absorption) = &self.absorption {
-            absorption.mirror.set(policy);
-        }
-    }
-}
-
-#[derive(Clone)]
-struct MirrorValve(Arc<(Mutex<MirrorPolicy>, Condvar)>);
-
-impl MirrorValve {
-    fn new(policy: MirrorPolicy) -> Self {
-        Self(Arc::new((Mutex::new(policy), Condvar::new())))
-    }
-
-    fn set(&self, policy: MirrorPolicy) {
-        let (state, changed) = &*self.0;
-        *state.lock().unwrap_or_else(PoisonError::into_inner) = policy;
-        changed.notify_all();
-    }
-
-    fn await_flow(&self) {
-        let (state, changed) = &*self.0;
-        let mut policy = state.lock().unwrap_or_else(PoisonError::into_inner);
-        while !policy.active() {
-            policy = changed.wait(policy).unwrap_or_else(PoisonError::into_inner);
-        }
+        self.crew.lane.set_mirror(policy);
     }
 }
 
@@ -711,8 +754,11 @@ enum MediaCommand {
     },
 }
 
-fn refresh_loop(index: Index, commands: Receiver<RefreshCommand>, events: Klaxon) {
+fn refresh_loop(commands: Receiver<RefreshCommand>, lane: &Lane) {
     while let Ok(first) = commands.recv() {
+        let Some(index) = lane.tenure() else {
+            return;
+        };
         let mut search = None;
         let mut stats = None;
         let mut suggest = None;
@@ -732,14 +778,14 @@ fn refresh_loop(index: Index, commands: Receiver<RefreshCommand>, events: Klaxon
                 Ok(hits) => Event::Suggested { serial, hits },
                 Err(err) => Event::Fault(format!("{err:#}")),
             };
-            events.send(event);
+            lane.send(event);
         }
         if let Some((serial, patterns)) = patterns {
             let event = match index.tag_pattern_matches(&patterns) {
                 Ok(expansions) => Event::PatternsResolved { serial, expansions },
                 Err(err) => Event::Fault(format!("{err:#}")),
             };
-            events.send(event);
+            lane.send(event);
         }
         if let Some((serial, query, local_favorites, corpus, sort, dates, topology, limit)) = search
         {
@@ -758,7 +804,7 @@ fn refresh_loop(index: Index, commands: Receiver<RefreshCommand>, events: Klaxon
                     fault: format!("{err:#}"),
                 },
             };
-            events.send(event);
+            lane.send(event);
         }
         if let Some(serial) = stats {
             let event = match index.stats() {
@@ -768,7 +814,7 @@ fn refresh_loop(index: Index, commands: Receiver<RefreshCommand>, events: Klaxon
                     fault: format!("{err:#}"),
                 },
             };
-            events.send(event);
+            lane.send(event);
         }
     }
 }
@@ -822,46 +868,47 @@ fn collect_refresh(
     }
 }
 
-fn family_loop(
-    booru: Danbooru,
-    tenure: Tenure,
-    gate: RateGate,
-    commands: Receiver<FamilyCommand>,
-    events: Klaxon,
-) {
+fn family_loop(booru: Danbooru, commands: Receiver<FamilyCommand>, lane: &Lane) {
     while let Ok(mut command) = commands.recv() {
         for newer in commands.try_iter() {
             command = newer;
         }
+        let Some(tenure) = lane.tenure() else {
+            return;
+        };
         match tenure.family_tree(command.id) {
-            Ok(tree) => events.send(Event::Family {
+            Ok(tree) => lane.send(Event::Family {
                 serial: command.serial,
                 tree,
             }),
             Err(err) => {
-                events.send(Event::FamilyFault {
+                lane.send(Event::FamilyFault {
                     serial: command.serial,
                     fault: format!("{err:#}"),
                 });
                 continue;
             }
         }
-        let Some(scribe) = tenure.scribe() else {
+        if tenure.sealed() {
             continue;
-        };
-        match hydrate_family(&booru, scribe, &gate, command.id) {
-            Ok(true) => match scribe.family_tree(command.id) {
-                Ok(tree) => events.send(Event::Family {
+        }
+        drop(tenure);
+        match hydrate_family(&booru, lane, command.id) {
+            Ok(true) => match lane
+                .scribe()
+                .and_then(|scribe| scribe.family_tree(command.id))
+            {
+                Ok(tree) => lane.send(Event::Family {
                     serial: command.serial,
                     tree,
                 }),
-                Err(err) => events.send(Event::FamilyFault {
+                Err(err) => lane.send(Event::FamilyFault {
                     serial: command.serial,
                     fault: format!("{err:#}"),
                 }),
             },
             Ok(false) => {}
-            Err(err) => events.send(Event::FamilyFault {
+            Err(err) => lane.send(Event::FamilyFault {
                 serial: command.serial,
                 fault: format!("{err:#}"),
             }),
@@ -869,12 +916,7 @@ fn family_loop(
     }
 }
 
-fn definition_loop(
-    booru: Danbooru,
-    gate: RateGate,
-    commands: Receiver<DefinitionCommand>,
-    events: Klaxon,
-) {
+fn definition_loop(booru: Danbooru, commands: Receiver<DefinitionCommand>, lane: &Lane) {
     while let Ok(mut command) = commands.recv() {
         let mut cancelled = Vec::new();
         for newer in commands.try_iter() {
@@ -882,9 +924,11 @@ fn definition_loop(
             command = newer;
         }
         if !cancelled.is_empty() {
-            events.send(Event::TagDefinitionsCancelled(cancelled));
+            lane.send(Event::TagDefinitionsCancelled(cancelled));
         }
-        gate.wait();
+        if lane.turn(Turn::Read).is_err() {
+            return;
+        }
         let result = booru
             .tag_definitions()
             .context("provider withdrew tag-definition capability")
@@ -892,12 +936,12 @@ fn definition_loop(
             .and_then(|source| {
                 source.tag_definition(&command.tag).map_err(|fault| {
                     if let Some(cooloff) = fault.cooloff {
-                        gate.defer(cooloff);
+                        lane.defer_reads(cooloff);
                     }
                     fault.message
                 })
             });
-        events.send(Event::TagDefinition {
+        lane.send(Event::TagDefinition {
             serial: command.serial,
             tag: command.tag,
             result,
@@ -905,20 +949,16 @@ fn definition_loop(
     }
 }
 
-fn account_loop(
-    account: DanbooruAccount,
-    scribe: Scribe,
-    commands: Receiver<AccountCommand>,
-    events: Klaxon,
-) {
-    let write_gate = RateGate::new(DANBOORU_WRITE_GAP);
+fn account_loop(account: DanbooruAccount, commands: Receiver<AccountCommand>, lane: &Lane) {
     while let Ok(command) = commands.recv() {
         match command {
             AccountCommand::AddPostTags { id, tags } => {
-                write_gate.wait();
+                if lane.turn(Turn::Write).is_err() {
+                    return;
+                }
                 let (post, result) = match account.add_post_tags(id, &tags) {
                     Ok(harvest) => {
-                        let (post, stored) = absorb_account_harvest(&scribe, &harvest);
+                        let (post, stored) = absorb_account_harvest(lane, &harvest);
                         let result =
                             stored.map_err(|err| format!("store edited post {id}: {err:#}"));
                         (Some(post), result)
@@ -926,7 +966,7 @@ fn account_loop(
                     Err(fault) => {
                         let mut message = fault.message;
                         let post = fault.harvest.as_deref().map(|harvest| {
-                            let (post, stored) = absorb_account_harvest(&scribe, harvest);
+                            let (post, stored) = absorb_account_harvest(lane, harvest);
                             if let Err(err) = stored {
                                 let _written = write!(message, "; store reconciled post: {err:#}");
                             }
@@ -935,35 +975,32 @@ fn account_loop(
                         (post, Err(message))
                     }
                 };
-                events.send(Event::PostTagsEdited { id, post, result });
+                lane.send(Event::PostTagsEdited { id, post, result });
             }
         }
     }
 }
 
 fn absorb_account_harvest(
-    scribe: &Scribe,
+    lane: &Lane,
     harvest: &crate::model::Harvest,
 ) -> (Box<PostRecord>, Result<()>) {
     let post = Box::new(harvest.post.clone());
-    let stored = scribe.absorb_harvest(std::slice::from_ref(harvest));
+    let stored = lane
+        .scribe()
+        .and_then(|scribe| scribe.absorb_harvest(std::slice::from_ref(harvest)));
     (post, stored)
 }
 
-fn hydrate_family(
-    booru: &Danbooru,
-    index: &Scribe,
-    gate: &RateGate,
-    focus: PostId,
-) -> Result<bool> {
-    if index.family_hydrated(focus)? {
+fn hydrate_family(booru: &Danbooru, lane: &Lane, focus: PostId) -> Result<bool> {
+    if lane.scribe()?.family_hydrated(focus)? {
         return Ok(false);
     }
     let mut facts = BTreeMap::new();
     let mut cursor = focus;
     let mut root = focus;
     for _ in 0..=4 {
-        gate.wait();
+        lane.turn(Turn::Read)?;
         let Some(fact) = booru.kin_single(cursor)? else {
             break;
         };
@@ -992,7 +1029,7 @@ fn hydrate_family(
             anyhow::bail!("family rooted at #{root} exceeds {MAX_FAMILY_FETCHES} fetches");
         }
         fetches += 1;
-        gate.wait();
+        lane.turn(Turn::Read)?;
         for child in booru.kin_children(parent)? {
             if child.has_children {
                 queue.push_back(child.id);
@@ -1004,22 +1041,19 @@ fn hydrate_family(
         anyhow::bail!("Danbooru returned no kin record for #{focus}");
     }
     let facts = facts.into_values().collect::<Vec<_>>();
-    let missing = index.missing_posts(facts.iter().map(|fact| fact.id))?;
+    let missing = lane
+        .scribe()?
+        .missing_posts(facts.iter().map(|fact| fact.id))?;
     for ids in missing.chunks(FAMILY_POST_BATCH) {
-        gate.wait();
-        index.absorb_harvest(&booru.posts_by_ids(ids)?)?;
+        lane.turn(Turn::Read)?;
+        let posts = booru.posts_by_ids(ids)?;
+        lane.scribe()?.absorb_harvest(&posts)?;
     }
-    index.absorb_family(&facts, root)?;
+    lane.scribe()?.absorb_family(&facts, root)?;
     Ok(true)
 }
 
-fn warm_loop(
-    booru: Danbooru,
-    index: Scribe,
-    gate: RateGate,
-    commands: Receiver<WarmCommand>,
-    events: Klaxon,
-) {
+fn warm_loop(booru: Danbooru, commands: Receiver<WarmCommand>, lane: &Lane) {
     for command in commands {
         let event = match command {
             WarmCommand::Warm {
@@ -1029,7 +1063,7 @@ fn warm_loop(
                 pages,
             } => {
                 let query_key = query.to_text();
-                match warm(&booru, &index, &gate, query, sort, first_page, pages) {
+                match warm(&booru, lane, query, sort, first_page, pages) {
                     Ok(event) => event,
                     Err(err) => Event::WarmFault {
                         query_key,
@@ -1039,19 +1073,22 @@ fn warm_loop(
                     },
                 }
             }
-            WarmCommand::Refetch(id) => match refetch(&booru, &index, &gate, id) {
+            WarmCommand::Refetch(id) => match refetch(&booru, lane, id) {
                 Ok(event) => event,
                 Err(err) => Event::Fault(format!("{err:#}")),
             },
         };
-        events.send(event);
+        lane.send(event);
     }
 }
 
-fn media_dispatch(commands: Receiver<MediaCommand>, work: Sender<MediaCommand>) {
+fn media_dispatch(commands: Receiver<MediaCommand>, work: Sender<MediaCommand>, lane: &Lane) {
     let mut pending = VecDeque::new();
     let mut epoch = BladeEpoch::ROOT;
     while let Some(command) = next_media_command(&commands, &mut pending, &mut epoch) {
+        if lane.shift().is_none() {
+            return;
+        }
         // The offer times out so a command waiting on a saturated pool returns
         // to the queue and stays subject to epoch culling and reprioritization.
         match work.send_timeout(command, MEDIA_OFFER_PATIENCE) {
@@ -1062,8 +1099,11 @@ fn media_dispatch(commands: Receiver<MediaCommand>, work: Sender<MediaCommand>) 
     }
 }
 
-fn media_fetch_loop(media: MediaCache, work: Receiver<MediaCommand>, events: Klaxon) {
+fn media_fetch_loop(media: MediaCache, work: Receiver<MediaCommand>, lane: &Lane) {
     for command in work {
+        if lane.shift().is_none() {
+            return;
+        }
         let event = match command {
             MediaCommand::Blade {
                 id, bucket, url, ..
@@ -1106,7 +1146,7 @@ fn media_fetch_loop(media: MediaCache, work: Receiver<MediaCommand>, events: Kla
                 continue;
             }
         };
-        events.send(event);
+        lane.send(event);
     }
 }
 
@@ -1173,12 +1213,11 @@ impl MediaCommand {
     }
 }
 
-fn crawl_loop(booru: Danbooru, index: Scribe, gate: RateGate, mirror: MirrorValve, events: Klaxon) {
-    loop {
-        mirror.await_flow();
-        let gap = match crawl_once(&booru, &index, &gate) {
+fn crawl_loop(booru: Danbooru, lane: &Lane) {
+    while lane.await_flow() {
+        let gap = match crawl_once(&booru, lane) {
             Ok(event @ Event::Crawled { posts, .. }) => {
-                events.murmur(event);
+                lane.murmur(event);
                 if posts == 0 {
                     CRAWL_EMPTY_GAP
                 } else {
@@ -1186,26 +1225,28 @@ fn crawl_loop(booru: Danbooru, index: Scribe, gate: RateGate, mirror: MirrorValv
                 }
             }
             Ok(event) => {
-                events.murmur(event);
+                lane.murmur(event);
                 CRAWL_GAP
             }
             Err(err) => {
-                events.murmur(Event::Fault(format!("{err:#}")));
+                lane.murmur(Event::Fault(format!("{err:#}")));
                 CRAWL_FAULT_GAP
             }
         };
-        if !gap.is_zero() {
-            thread::sleep(gap);
+        if !gap.is_zero() && !lane.rest(gap) {
+            return;
         }
     }
 }
 
-fn merge_loop(index: Scribe, events: Klaxon) {
-    loop {
-        let gap = match index.merge_pending_facts(FactMergeBudget::STEADY) {
+fn merge_loop(lane: &Lane) {
+    while let Ok(index) = lane.scribe() {
+        let merged = index.merge_pending_facts(FactMergeBudget::STEADY);
+        drop(index);
+        let gap = match merged {
             Ok(merge) if merge.batches == 0 => MERGE_IDLE_GAP,
             Ok(merge) => {
-                events.murmur(Event::FactsMerged {
+                lane.murmur(Event::FactsMerged {
                     batches: merge.batches,
                     bytes: merge.bytes,
                     groups: merge.groups,
@@ -1213,18 +1254,19 @@ fn merge_loop(index: Scribe, events: Klaxon) {
                 MERGE_GAP
             }
             Err(err) => {
-                events.murmur(Event::Fault(format!("{err:#}")));
+                lane.murmur(Event::Fault(format!("{err:#}")));
                 CRAWL_FAULT_GAP
             }
         };
-        thread::sleep(gap);
+        if !lane.rest(gap) {
+            return;
+        }
     }
 }
 
 fn warm(
     booru: &Danbooru,
-    index: &Scribe,
-    gate: &RateGate,
+    lane: &Lane,
     query: Query,
     sort: Sort,
     first_page: u32,
@@ -1236,7 +1278,7 @@ fn warm(
     let mut exhausted = false;
     for offset in 0..pages {
         let page = first_page + offset;
-        gate.wait();
+        lane.turn(Turn::Read)?;
         let posts = booru.posts(&query, sort, page)?;
         fetched += 1;
         if posts.is_empty() {
@@ -1244,7 +1286,7 @@ fn warm(
             break;
         }
         absorbed += posts.len();
-        index.absorb_harvest(&posts)?;
+        lane.scribe()?.absorb_harvest(&posts)?;
     }
     Ok(Event::Warmed {
         query_key: query.to_text(),
@@ -1256,10 +1298,10 @@ fn warm(
     })
 }
 
-fn refetch(booru: &Danbooru, index: &Scribe, gate: &RateGate, id: PostId) -> Result<Event> {
-    gate.wait();
+fn refetch(booru: &Danbooru, lane: &Lane, id: PostId) -> Result<Event> {
+    lane.turn(Turn::Read)?;
     let posts = booru.single(id)?;
-    index.absorb_harvest(&posts)?;
+    lane.scribe()?.absorb_harvest(&posts)?;
     Ok(Event::Refetched {
         post: posts
             .into_iter()
@@ -1268,13 +1310,13 @@ fn refetch(booru: &Danbooru, index: &Scribe, gate: &RateGate, id: PostId) -> Res
     })
 }
 
-fn crawl_once(booru: &Danbooru, index: &Scribe, gate: &RateGate) -> Result<Event> {
-    let before = index.crawl_before()?;
-    gate.wait();
+fn crawl_once(booru: &Danbooru, lane: &Lane) -> Result<Event> {
+    let before = lane.scribe()?.crawl_before()?;
+    lane.turn(Turn::Backfill)?;
     let posts = booru.crawl_page(before)?;
     let next = posts.iter().map(|harvest| harvest.post.id).min();
-    if !posts.is_empty() || next.is_some() {
-        index.absorb_crawl_harvest(&posts, next)?;
+    if !posts.is_empty() {
+        lane.scribe()?.absorb_crawl_harvest(&posts, next)?;
     }
     Ok(Event::Crawled {
         posts: posts.len(),
@@ -1282,45 +1324,44 @@ fn crawl_once(booru: &Danbooru, index: &Scribe, gate: &RateGate) -> Result<Event
     })
 }
 
-fn kin_loop(booru: Danbooru, index: Scribe, gate: RateGate, mirror: MirrorValve, events: Klaxon) {
-    loop {
-        mirror.await_flow();
-        let gap = match kin_once(&booru, &index, &gate) {
+fn kin_loop(booru: Danbooru, lane: &Lane) {
+    while lane.await_flow() {
+        let gap = match kin_once(&booru, lane) {
             Ok(event @ Event::KinCrawled { complete, .. }) => {
-                events.murmur(event);
+                lane.murmur(event);
                 if complete {
                     return;
                 }
                 CRAWL_GAP
             }
             Ok(event) => {
-                events.murmur(event);
+                lane.murmur(event);
                 CRAWL_GAP
             }
             Err(err) => {
-                events.murmur(Event::Fault(format!("{err:#}")));
+                lane.murmur(Event::Fault(format!("{err:#}")));
                 CRAWL_FAULT_GAP
             }
         };
-        if !gap.is_zero() {
-            thread::sleep(gap);
+        if !gap.is_zero() && !lane.rest(gap) {
+            return;
         }
     }
 }
 
-fn kin_once(booru: &Danbooru, index: &Scribe, gate: &RateGate) -> Result<Event> {
-    let Backfill::Running(before) = index.kin_backfill()? else {
+fn kin_once(booru: &Danbooru, lane: &Lane) -> Result<Event> {
+    let Backfill::Running(before) = lane.scribe()?.kin_backfill()? else {
         return Ok(Event::KinCrawled {
             posts: 0,
             before: None,
             complete: true,
         });
     };
-    gate.wait();
+    lane.turn(Turn::Backfill)?;
     let facts = booru.kin_page(before)?;
     let next = facts.iter().map(|fact| fact.id).min();
     let complete = facts.is_empty();
-    index.absorb_kin_crawl(&facts, next, complete)?;
+    lane.scribe()?.absorb_kin_crawl(&facts, next, complete)?;
     Ok(Event::KinCrawled {
         posts: facts.len(),
         before: next,
@@ -1328,61 +1369,29 @@ fn kin_once(booru: &Danbooru, index: &Scribe, gate: &RateGate) -> Result<Event> 
     })
 }
 
-#[derive(Clone)]
-struct RateGate {
-    next: Arc<Mutex<Instant>>,
-    gap: Duration,
-}
-
-impl RateGate {
-    fn new(gap: Duration) -> Self {
-        Self {
-            next: Arc::new(Mutex::new(Instant::now())),
-            gap,
-        }
-    }
-
-    fn wait(&self) {
-        let mut next = match self.next.lock() {
-            Ok(next) => next,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let now = Instant::now();
-        if *next > now {
-            thread::sleep(*next - now);
-        }
-        *next = Instant::now() + self.gap;
-    }
-
-    fn defer(&self, delay: Duration) {
-        let mut next = match self.next.lock() {
-            Ok(next) => next,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *next = (*next).max(Instant::now() + delay);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::Index;
 
     #[test]
-    fn mirror_valve_blocks_and_releases_backfill() -> Result<()> {
-        let valve = MirrorValve::new(MirrorPolicy::Paused);
-        let witness = valve.clone();
-        let (tx, rx) = bounded(1);
-        let _waiter = thread::spawn(move || {
-            witness.await_flow();
-            let _sent = tx.send(());
-        });
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_millis(20)),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout)
-        ));
-        valve.set(MirrorPolicy::Active);
-        rx.recv_timeout(Duration::from_secs(1))
-            .context("mirror valve did not release")?;
+    fn closing_a_paused_mirror_releases_a_clean_index() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index.redb");
+        let tenure = Tenure::Forged(Index::forge(&path)?);
+        let (worker, _) = Worker::spawn(
+            tenure,
+            MediaCache::new(dir.path().join("media"))?,
+            egui::Context::default(),
+            MirrorPolicy::Paused,
+            None,
+            dir.path().to_owned(),
+        );
+        worker.send(Command::Stats { serial: 1 })?;
+        let _reply = worker.rx.recv_timeout(Duration::from_secs(5))?;
+        drop(worker);
+        // A writable reopen would silently repair a session abandoned by a detached lane.
+        let _reader = redb::ReadOnlyDatabase::open(path)?;
         Ok(())
     }
 

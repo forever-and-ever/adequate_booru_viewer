@@ -76,6 +76,11 @@ the swapchain at zero added cost. There is no JavaScript surface. Background
 threads perform network and decode work, then send decoded RGBA images to the
 UI thread for texture upload.
 
+Worker lanes borrow the index only for local operations. Closing disconnects
+the command and event queues, revokes index access and wakes paused crawlers
+and rate-limited requests. All joins share one two-second deadline. A network
+call that outlives the window cannot pin the index or write to it on return.
+
 The main grid is image-only for scan speed. Filter state lives in the
 Inspector's boolean-tree panel. One group is active; tag entry, autocomplete,
 and hover-palette mutations target that group. Group frames are color coded,
