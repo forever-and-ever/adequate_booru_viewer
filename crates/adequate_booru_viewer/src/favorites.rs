@@ -22,7 +22,10 @@ pub struct LocalFavorites {
 
 impl LocalFavorites {
     pub fn load(path: PathBuf) -> Result<Self> {
-        let posts = if path.exists() {
+        let posts = if path
+            .try_exists()
+            .with_context(|| format!("inspect {}", path.display()))?
+        {
             read_bitmap(&path)?
         } else {
             RoaringBitmap::new()
@@ -84,57 +87,36 @@ fn write_bitmap(path: &Path, posts: &RoaringBitmap) -> Result<()> {
         .parent()
         .with_context(|| format!("favorites path has no parent: {}", path.display()))?;
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let next = path.with_extension("roar.next");
-    {
-        let file = File::create(&next).with_context(|| format!("create {}", next.display()))?;
+    crate::durable::replace(path, |file| {
         let mut output = BufWriter::new(file);
-        output
-            .write_all(MAGIC)
-            .with_context(|| format!("write {} header", next.display()))?;
-        posts
-            .serialize_into(&mut output)
-            .with_context(|| format!("encode {}", next.display()))?;
-        output
-            .flush()
-            .with_context(|| format!("flush {}", next.display()))?;
-        output
-            .get_ref()
-            .sync_all()
-            .with_context(|| format!("sync {}", next.display()))?;
-    }
-    fs::rename(&next, path)
-        .with_context(|| format!("replace {} with {}", path.display(), next.display()))?;
-    #[cfg(unix)]
-    File::open(parent)
-        .with_context(|| format!("open {}", parent.display()))?
-        .sync_all()
-        .with_context(|| format!("sync {}", parent.display()))?;
-    Ok(())
+        output.write_all(MAGIC)?;
+        posts.serialize_into(&mut output)?;
+        output.flush()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn toggle_round_trips_canonically() -> Result<()> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .context("clock before Unix epoch")?
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("abv-favorites-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&dir).context("create test directory")?;
-        let path = dir.join("favorites.roar");
-
+    fn only_durable_toggles_reach_readers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("favorites.roar");
         let mut favorites = LocalFavorites::load(path.clone())?;
-        assert!(favorites.toggle(PostId(42))?);
-        assert!(favorites.contains(PostId(42)));
-        assert!(LocalFavorites::load(path.clone())?.contains(PostId(42)));
-        assert!(!favorites.toggle(PostId(42))?);
-        assert!(!LocalFavorites::load(path)?.contains(PostId(42)));
+        let id = PostId(42);
+        let before = favorites.snapshot();
 
-        fs::remove_dir_all(dir).context("remove test directory")
+        fs::create_dir(&path)?;
+        assert!(favorites.toggle(id).is_err());
+        assert!(!favorites.contains(id));
+        fs::remove_dir(&path)?;
+
+        assert!(favorites.toggle(id)?);
+        assert!(!before.contains(id.0));
+        let mut reopened = LocalFavorites::load(path.clone())?;
+        assert!(!reopened.toggle(id)?);
+        assert!(!LocalFavorites::load(path)?.contains(id));
+        Ok(())
     }
 }

@@ -1124,7 +1124,8 @@ fn media_fetch_loop(media: MediaCache, work: Receiver<MediaCommand>, lane: &Lane
 
 fn save_media(media: &MediaCache, id: PostId, url: &str, path: PathBuf) -> Result<PathBuf> {
     let bytes = media.bytes(id, url)?;
-    std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+    use std::io::Write as _;
+    crate::durable::replace(&path, |file| file.write_all(&bytes))?;
     Ok(path)
 }
 

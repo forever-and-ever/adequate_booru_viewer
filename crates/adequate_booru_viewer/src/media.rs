@@ -1,19 +1,15 @@
 use anyhow::{Context as _, Result, bail};
 use image::{ImageBuffer, ImageReader, Rgba, imageops::FilterType};
 use std::{
-    io::Cursor,
+    io::{Cursor, Read as _, Write as _},
     ops::Range,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use ureq::Agent;
 
 use crate::model::{PostId, media_extension};
 
-/// Monotonic claim for temp-file names: concurrent fetchers of the same id
-/// must never share a temp path.
-static CLAIM: AtomicU64 = AtomicU64::new(0);
 const MAX_MEDIA_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -128,22 +124,45 @@ impl MediaCache {
 
     pub fn bytes(&self, id: PostId, url: &str) -> Result<Vec<u8>> {
         let path = cache_path(&self.root, id, url);
-        match std::fs::read(&path) {
-            Ok(bytes) => Ok(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let bytes = self.fetch(url)?;
-                // Temp + rename: a crash or a racing fetcher can never leave
-                // a torn file that would poison decoding forever. No fsync —
-                // this is a cache; partial loss is fine, partial files not.
-                let claim = CLAIM.fetch_add(1, Ordering::Relaxed);
-                let tmp = path.with_extension(format!("part{claim:x}"));
-                std::fs::write(&tmp, &bytes).with_context(|| format!("write {}", tmp.display()))?;
-                std::fs::rename(&tmp, &path)
-                    .with_context(|| format!("install {}", path.display()))?;
-                Ok(bytes)
-            }
-            Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
+        let mut reader = std::fs::File::options();
+        let _ = reader.read(true);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            let _ = reader.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+            let _ = reader.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        match reader.open(&path) {
+            Ok(file) => {
+                return read_media(file).with_context(|| format!("read {}", path.display()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("open {}", path.display())),
+        }
+
+        let bytes = self.fetch(url)?;
+        if bytes.is_empty() {
+            bail!("empty media body");
+        }
+        // Each fetch owns its stage, even across processes. Only the rename
+        // publishes bytes; losing an unsynced cache entry is harmless.
+        let mut draft = tempfile::NamedTempFile::new_in(&self.root)
+            .with_context(|| format!("stage {}", path.display()))?;
+        draft
+            .write_all(&bytes)
+            .with_context(|| format!("write {}", path.display()))?;
+        let _installed = draft
+            .persist(&path)
+            .with_context(|| format!("install {}", path.display()))?;
+        Ok(bytes)
     }
 
     fn fetch(&self, url: &str) -> Result<Vec<u8>> {
@@ -161,8 +180,28 @@ impl MediaCache {
     }
 }
 
+fn usable(info: &std::fs::Metadata) -> bool {
+    info.is_file() && (1..=MAX_MEDIA_BYTES).contains(&info.len())
+}
+
+fn read_media(file: std::fs::File) -> Result<Vec<u8>> {
+    let info = file.metadata()?;
+    if !usable(&info) {
+        bail!("expected a nonempty media file up to {MAX_MEDIA_BYTES} bytes");
+    }
+    let mut bytes = Vec::with_capacity(info.len() as usize + 1);
+    // A concurrently growing entry cannot lift the network body limit.
+    let read = file.take(info.len() + 1).read_to_end(&mut bytes)?;
+    if read as u64 != info.len() {
+        bail!("media file changed during read");
+    }
+    Ok(bytes)
+}
+
 pub fn cached(root: &Path, id: PostId, url: &str) -> bool {
-    cache_path(root, id, url).is_file()
+    cache_path(root, id, url)
+        .symlink_metadata()
+        .is_ok_and(|info| usable(&info))
 }
 
 pub fn cache_path(root: &Path, id: PostId, url: &str) -> PathBuf {

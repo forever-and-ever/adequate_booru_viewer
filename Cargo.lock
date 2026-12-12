@@ -48,6 +48,7 @@ version = "1.4.3"
 dependencies = [
  "abv-contract",
  "anyhow",
+ "atomic-write-file",
  "base64",
  "brass_poolrooms",
  "crossbeam-channel",

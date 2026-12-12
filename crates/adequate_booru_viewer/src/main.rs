@@ -26,6 +26,7 @@ mod booru;
 mod commands;
 mod configuration;
 mod controls;
+mod durable;
 mod favorites;
 mod filter_bank;
 mod host;

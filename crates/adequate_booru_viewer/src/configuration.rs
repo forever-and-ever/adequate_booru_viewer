@@ -387,19 +387,7 @@ fn save_toml(value: &impl Serialize, path: &Path, what: &'static str) -> Result<
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let text = toml::to_string_pretty(value).context(what)?;
-    let tmp = path.with_extension("toml.tmp");
-    {
-        // fsync before rename: without it, a crash can atomically install an
-        // empty file — the one failure mode rename was meant to prevent.
-        let mut file =
-            std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        file.write_all(text.as_bytes())
-            .with_context(|| format!("write {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("sync {}", tmp.display()))?;
-    }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("replace {} with {}", path.display(), tmp.display()))
+    crate::durable::replace(path, |file| file.write_all(text.as_bytes()))
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
