@@ -111,6 +111,7 @@ const SORT_HEAD_CAP: usize = 262_144;
 /// O(containers actually needed). Reach for it when the index outgrows this
 /// cache; it obsoletes the vault entirely.
 struct Vault {
+    tags: Option<TagRun>,
     slots: HashMap<posting::Key, (Arc<RoaringBitmap>, u64)>,
     clock: u64,
 }
@@ -119,6 +120,7 @@ impl Vault {
     fn new() -> Self {
         Self {
             slots: HashMap::new(),
+            tags: None,
             clock: 0,
         }
     }
@@ -153,8 +155,97 @@ impl Vault {
         bitmap
     }
 
-    fn evict(&mut self, lane: PostingLane, key: &str) {
-        let _old = self.slots.remove(&posting::Key::new(lane, key));
+    fn merged(&mut self, key: &posting::Key, change: i64) {
+        let _old = self.slots.remove(key);
+        if key.lane == PostingLane::Tag
+            && let Some(run) = &mut self.tags
+        {
+            run.merged(&key.key, change);
+        }
+    }
+}
+
+/// One run of merged tag postings. A short prefix pays for one sequential
+/// header scan; typing more characters narrows the same ordered range.
+/// Unmerged changes belong to the reader's snapshot, not to this cache.
+struct TagRun {
+    prefix: String,
+    counts: BTreeMap<String, u64>,
+}
+
+impl TagRun {
+    fn load(
+        chunks: &impl redb::ReadableTable<&'static str, &'static [u8]>,
+        prefix: &str,
+    ) -> Result<Self> {
+        let mut counts = BTreeMap::new();
+        for row in chunks
+            .range(prefix..)
+            .with_context(|| format!("range tag counts {prefix}"))?
+        {
+            let (key, bytes) = row.context("read tag posting")?;
+            let key = key.value();
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let (tag, _) = key.split_once('\0').context("invalid tag chunk key")?;
+            let posts = chunk_count(bytes.value())?;
+            if let Some(mut entry) = counts.last_entry()
+                && entry.key() == tag
+            {
+                *entry.get_mut() += posts;
+            } else {
+                let _old = counts.insert(tag.to_owned(), posts);
+            }
+        }
+        Ok(Self {
+            prefix: prefix.to_owned(),
+            counts,
+        })
+    }
+
+    fn merged(&mut self, tag: &str, change: i64) {
+        if change == 0 || !tag.starts_with(&self.prefix) {
+            return;
+        }
+        let count = self.counts.entry(tag.to_owned()).or_default();
+        *count = count.saturating_add_signed(change);
+        if *count == 0 {
+            let _removed = self.counts.remove(tag);
+        }
+    }
+
+    fn best(
+        &self,
+        prefix: &str,
+        overrides: &BTreeMap<&str, u64>,
+        limit: usize,
+    ) -> Vec<(String, u64)> {
+        let merged = self
+            .counts
+            .range(prefix.to_owned()..)
+            .take_while(|(tag, _)| tag.starts_with(prefix))
+            .filter(|(tag, _)| !overrides.contains_key(tag.as_str()))
+            .map(|(tag, &posts)| (tag.as_str(), posts));
+        let mut best = BinaryHeap::new();
+        for (tag, posts) in merged.chain(overrides.iter().map(|(&tag, &posts)| (tag, posts))) {
+            if posts == 0 {
+                continue;
+            }
+            // The heap root is the least popular (then alphabetically last) survivor.
+            let rank = (Reverse(posts), tag);
+            if best.len() < limit {
+                best.push(rank);
+            } else if let Some(mut worst) = best.peek_mut()
+                && rank < *worst
+            {
+                *worst = rank;
+            }
+        }
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|(Reverse(posts), tag)| (tag.to_owned(), posts))
+            .collect()
     }
 }
 
@@ -544,45 +635,83 @@ impl Index {
         let Some(prefix) = normalize_prefix(prefix) else {
             return Ok(Vec::new());
         };
-        let tx = self.db.begin_read().context("begin tag suggestion read")?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let tx = self.snapshot("begin tag suggestion read")?;
         let chunks = tx.open_table(TAG_CHUNKS).context("open tag chunks")?;
         let kinds = tx.open_table(TAG_KINDS).context("open tag kind table")?;
         let facts = tx.open_table(POSTING_FACTS).context("open posting facts")?;
         let pending = pending_facts(&facts)?;
-        let mut candidates = BTreeSet::new();
-        let candidate_cap = limit.saturating_mul(32).max(limit);
-        collect_chunked_tag_names(&chunks, &prefix, candidate_cap, &mut candidates)?;
-        for (key, _) in pending.groups() {
+        let mut overrides = BTreeMap::new();
+        for (key, delta) in pending.groups() {
             if key.lane == PostingLane::Tag && key.key.starts_with(&prefix) {
-                let _inserted = candidates.insert(key.key.clone());
-            }
-            if candidates.len() >= candidate_cap {
-                break;
+                let count = amended_count(&chunks, &key.key, delta)?;
+                let _old = overrides.insert(key.key.as_str(), count);
             }
         }
-        let mut hits = Vec::with_capacity(candidates.len());
-        for tag in candidates {
-            let Some(tag_atom) = Tag::forge(&tag) else {
-                continue;
-            };
-            hits.push(TagSuggestion {
-                kind: read_tag_kind(&kinds, &tag_atom)?,
-                posts: tag_post_count(&chunks, &pending, &tag)?,
-                tag,
-            });
-        }
-        hits.sort_unstable_by(|a, b| b.posts.cmp(&a.posts).then_with(|| a.tag.cmp(&b.tag)));
-        hits.truncate(limit);
-        Ok(hits)
+        let warm = tx.warrant.cached(|| {
+            let vault = lock(&self.vault);
+            let run = vault
+                .tags
+                .as_ref()
+                .filter(|run| prefix.starts_with(&run.prefix))?;
+            Some(run.best(&prefix, &overrides, limit))
+        });
+        let winners = if let Some(hits) = warm {
+            hits
+        } else {
+            let run = TagRun::load(&chunks, &prefix)?;
+            let hits = run.best(&prefix, &overrides, limit);
+            if let Some(_gate) = tx.warrant.gate() {
+                lock(&self.vault).tags = Some(run);
+            }
+            hits
+        };
+        winners
+            .into_iter()
+            .map(|(tag, posts)| {
+                let atom = Tag::forge(&tag).context("empty tag in posting")?;
+                Ok(TagSuggestion {
+                    kind: read_tag_kind(&kinds, &atom)?,
+                    tag,
+                    posts,
+                })
+            })
+            .collect()
     }
 
     pub fn tag_pattern_matches(
         &self,
         patterns: &[TagPattern],
     ) -> Result<Vec<(TagPattern, Vec<TagPatternMatch>)>> {
-        self.ensure_tag_bank()?;
-        let bank = read(&self.tag_bank);
-        let bank = bank.as_ref().context("tag bank was not initialized")?;
+        let tx = self.snapshot("begin tag bank read")?;
+        self.patterns_at(&tx, patterns)
+    }
+
+    fn patterns_at(
+        &self,
+        tx: &Snapshot<'_>,
+        patterns: &[TagPattern],
+    ) -> Result<Vec<(TagPattern, Vec<TagPatternMatch>)>> {
+        let Some(epoch) = tx.warrant.gate() else {
+            return Self::expand(patterns, &Self::load_tag_bank(tx)?);
+        };
+        // Hand the epoch over to the bank lock. A concurrent commit patches
+        // this bank before it publishes its epoch, never ahead of this search.
+        if let Some(bank) = read(&self.tag_bank).as_ref() {
+            drop(epoch);
+            return Self::expand(patterns, bank);
+        }
+        let mut slot = write(&self.tag_bank);
+        drop(epoch);
+        Self::expand(patterns, slot.insert(Self::load_tag_bank(tx)?))
+    }
+
+    fn expand(
+        patterns: &[TagPattern],
+        bank: &BTreeMap<Tag, TagKind>,
+    ) -> Result<Vec<(TagPattern, Vec<TagPatternMatch>)>> {
         patterns
             .iter()
             .map(|pattern| {
@@ -602,12 +731,7 @@ impl Index {
             .collect()
     }
 
-    fn ensure_tag_bank(&self) -> Result<()> {
-        let mut slot = write(&self.tag_bank);
-        if slot.is_some() {
-            return Ok(());
-        }
-        let tx = self.db.begin_read().context("begin tag bank read")?;
+    fn load_tag_bank(tx: &ReadTransaction) -> Result<BTreeMap<Tag, TagKind>> {
         let kinds = tx.open_table(TAG_KINDS).context("open tag kind table")?;
         let mut bank = BTreeMap::new();
         for row in kinds.iter().context("iterate tag bank")? {
@@ -616,8 +740,7 @@ impl Index {
             let kind = TagKind::from_code(kind.value()).context("invalid indexed tag kind")?;
             let _old = bank.insert(tag, kind);
         }
-        *slot = Some(bank);
-        Ok(())
+        Ok(bank)
     }
 
     pub fn tag_kind(&self, tag: &Tag) -> Result<TagKind> {
@@ -746,6 +869,9 @@ impl Index {
     ) -> Result<SearchHit> {
         startup("index.search.enter");
         let dates = dates.normalized();
+        // Kin writers hold this lock through commit and atlas application.
+        // Keep family ordering and badges on the same generation as the rows.
+        let atlas = (topology == GalleryTopology::Grouped).then(|| read(&self.kin));
         let tx = self.snapshot("begin index read")?;
         startup("index.search.tx");
         let posts = tx.open_table(POSTS).context("open posts")?;
@@ -790,8 +916,8 @@ impl Index {
         }?;
         startup("index.search.candidates.len");
 
-        let ids = match topology {
-            GalleryTopology::Ungrouped => self.favorite_ordered_ids(
+        let ids = match atlas.as_deref() {
+            None => self.favorite_ordered_ids(
                 &tx,
                 &posts,
                 &candidate,
@@ -800,19 +926,16 @@ impl Index {
                 window,
                 limit,
             )?,
-            GalleryTopology::Grouped => {
-                let atlas = read(&self.kin);
-                self.favorite_ordered_family_ids(
-                    &tx,
-                    &posts,
-                    &atlas,
-                    &candidate,
-                    favorite_ranks.as_deref(),
-                    sort,
-                    window,
-                    limit,
-                )?
-            }
+            Some(atlas) => self.favorite_ordered_family_ids(
+                &tx,
+                &posts,
+                atlas,
+                &candidate,
+                favorite_ranks.as_deref(),
+                sort,
+                window,
+                limit,
+            )?,
         };
         startup("index.search.ids");
 
@@ -824,9 +947,7 @@ impl Index {
         let mut hydrated = Vec::with_capacity(ids.len());
         for id in ids {
             let id = PostId(id);
-            if tx.warrant.reads()
-                && let Some(post) = lock(&self.records).get(id)
-            {
+            if let Some(post) = tx.warrant.cached(|| lock(&self.records).get(id)) {
                 if post.indexable() {
                     hydrated.push(post);
                 }
@@ -850,8 +971,7 @@ impl Index {
         }
         startup("index.search.posts.loaded");
         let mut families = BTreeMap::new();
-        if topology == GalleryTopology::Grouped {
-            let atlas = read(&self.kin);
+        if let Some(atlas) = atlas.as_deref() {
             let children = tx
                 .open_table(kin::CHILDREN)
                 .context("open result-family children")?;
@@ -864,7 +984,7 @@ impl Index {
                 let badge = if let Some(badge) = badges.get(&root).copied() {
                     Some(badge)
                 } else {
-                    let badge = kin::family_badge(&posts, &children, &hints, &atlas, post.id)?;
+                    let badge = kin::family_badge(&posts, &children, &hints, atlas, post.id)?;
                     if let Some(badge) = badge {
                         let _old = badges.insert(root, badge);
                     }
@@ -890,9 +1010,7 @@ impl Index {
         posts: &impl redb::ReadableTable<u64, &'static [u8]>,
         source: &Arc<RoaringBitmap>,
     ) -> Result<Arc<FavoriteRanks>> {
-        if tx.warrant.reads()
-            && let Some(ranks) = lock(&self.favorite_ranks).get(source)
-        {
+        if let Some(ranks) = tx.warrant.cached(|| lock(&self.favorite_ranks).get(source)) {
             return Ok(ranks);
         }
         let mut available = RoaringBitmap::new();
@@ -1028,9 +1146,7 @@ impl Index {
     }
 
     fn sort_head(&self, tx: &Snapshot<'_>, sort: Sort) -> Result<Arc<Vec<u32>>> {
-        if tx.warrant.reads()
-            && let Some(ids) = lock(&self.sort_heads).get(sort)
-        {
+        if let Some(ids) = tx.warrant.cached(|| lock(&self.sort_heads).get(sort)) {
             return Ok(ids);
         }
         let ids = Arc::new(match sort {
@@ -1223,9 +1339,7 @@ impl Index {
     }
 
     fn sort_keys(&self, tx: &Snapshot<'_>, sort: Sort) -> Result<Arc<Vec<u64>>> {
-        if tx.warrant.reads()
-            && let Some(keys) = lock(&self.sort_keys).get(sort)
-        {
+        if let Some(keys) = tx.warrant.cached(|| lock(&self.sort_keys).get(sort)) {
             return Ok(keys);
         }
         let keys = Arc::new(match sort {
@@ -1328,7 +1442,7 @@ impl Index {
             let pattern_matches = if patterns.is_empty() {
                 HashMap::new()
             } else {
-                self.tag_pattern_matches(&patterns)?
+                self.patterns_at(tx, &patterns)?
                     .into_iter()
                     .map(|(pattern, matches)| {
                         (
@@ -1370,7 +1484,6 @@ impl Scribe {
         let tx = self.begin_quick_write("begin index write")?;
         Self::absorb_into(&tx, &posts)?;
         self.commit_outdating(tx, "commit index write", &posts)?;
-        self.patch_tag_bank(&posts);
         Ok(())
     }
 
@@ -1439,7 +1552,6 @@ impl Scribe {
         }
         self.commit_outdating(tx, "commit harvested index write", &posts)?;
         atlas.apply(&mutation)?;
-        self.patch_tag_bank(&posts);
         Ok(())
     }
 
@@ -1459,6 +1571,7 @@ impl Scribe {
             lock(&self.sort_heads).clear();
             lock(&self.sort_keys).refresh(posts);
             lock(&self.favorite_ranks).invalidate(posts);
+            self.patch_tag_bank(posts);
         })
     }
 
@@ -1538,21 +1651,19 @@ impl Scribe {
             bytes = bytes.saturating_add(encoded.len());
             batch.assimilate(FactBatch::decode(encoded)?);
         }
-        let groups = batch.groups().count();
+        let mut changes = Vec::new();
         {
             let mut tag_chunks = tx.open_table(TAG_CHUNKS).context("open tag chunks")?;
             let mut rating_chunks = tx.open_table(RATING_CHUNKS).context("open rating chunks")?;
             for (key, delta) in batch.groups() {
-                match key.lane {
-                    PostingLane::Tag => {
-                        apply_delta_chunks(&mut tag_chunks, &key.key, delta)?;
-                    }
-                    PostingLane::Rating => {
-                        apply_delta_chunks(&mut rating_chunks, &key.key, delta)?;
-                    }
-                }
+                let chunks = match key.lane {
+                    PostingLane::Tag => &mut tag_chunks,
+                    PostingLane::Rating => &mut rating_chunks,
+                };
+                changes.push((key, apply_delta_chunks(chunks, &key.key, delta)?));
             }
         }
+        let groups = changes.len();
         {
             let mut facts = tx.open_table(POSTING_FACTS).context("open posting facts")?;
             for (seq, _) in &pending {
@@ -1563,8 +1674,8 @@ impl Scribe {
         }
         self.commit_invalidating(tx, "commit posting fact merge", || {
             let mut vault = lock(&self.vault);
-            for (key, _) in batch.groups() {
-                vault.evict(key.lane, &key.key);
+            for (key, change) in changes {
+                vault.merged(key, change);
             }
         })?;
         Ok(FactMerge {
@@ -2080,7 +2191,8 @@ fn apply_delta_chunks(
     table: &mut redb::Table<'_, &str, &[u8]>,
     key: &str,
     delta: &posting::Delta,
-) -> Result<()> {
+) -> Result<i64> {
+    let mut change = 0;
     let mut chunks = touched_chunks(&delta.add);
     chunks.extend(touched_chunks(&delta.del));
     for chunk in chunks {
@@ -2088,11 +2200,13 @@ fn apply_delta_chunks(
         let mut bitmap = read_chunk_row(table, &chunk_key)?.unwrap_or_default();
         let incoming_add = restrict_chunk(&delta.add, chunk);
         let incoming_del = restrict_chunk(&delta.del, chunk);
+        change -= i64::try_from(bitmap.len())?;
         bitmap -= &incoming_del;
         bitmap |= &incoming_add;
+        change += i64::try_from(bitmap.len())?;
         put_chunk(table, &chunk_key, &bitmap)?;
     }
-    Ok(())
+    Ok(change)
 }
 
 fn put_chunk(
@@ -2162,13 +2276,8 @@ fn posting_count(
     lane: PostingLane,
     key: &str,
 ) -> Result<u64> {
-    if pending.group(lane, key).is_some() {
-        let mut bitmap = read_chunk_bitmap(chunks, key)?;
-        if let Some(delta) = pending.group(lane, key) {
-            bitmap -= &delta.del;
-            bitmap |= &delta.add;
-        }
-        return Ok(bitmap.len());
+    if let Some(delta) = pending.group(lane, key) {
+        return amended_count(chunks, key, delta);
     }
     let mut total = 0_u64;
     let prefix = chunk_prefix(key);
@@ -2180,10 +2289,7 @@ fn posting_count(
         if !chunk_key.value().starts_with(&prefix) {
             break;
         }
-        total += match posting::serialized_cardinality(bytes.value()) {
-            Some(count) => count,
-            None => posting::bitmap_decode(bytes.value())?.len(),
-        };
+        total += chunk_count(bytes.value())?;
     }
     Ok(total)
 }
@@ -2219,8 +2325,11 @@ struct Warrant<'a> {
 }
 
 impl Warrant<'_> {
-    fn reads(self) -> bool {
-        self.opened.is_some()
+    /// Hold the epoch through lookup: a newer search may already have
+    /// repopulated the cache while this reader still sees pre-commit rows.
+    fn cached<T>(self, lookup: impl FnOnce() -> Option<T>) -> Option<T> {
+        let _gate = self.gate()?;
+        lookup()
     }
 
     /// Holds the epoch through one fill, unless a commit is in flight or has
@@ -2255,10 +2364,7 @@ fn read_posting_bitmap(
     lane: PostingLane,
     key: &str,
 ) -> Result<BitmapCow> {
-    let cached = warrant
-        .reads()
-        .then(|| lock(vault).get(lane, key))
-        .flatten();
+    let cached = warrant.cached(|| lock(vault).get(lane, key));
     let base = if let Some(base) = cached {
         base
     } else {
@@ -2307,32 +2413,22 @@ fn read_chunk_bitmap(
     Ok(out)
 }
 
-fn collect_chunked_tag_names(
-    table: &impl redb::ReadableTable<&'static str, &'static [u8]>,
-    prefix: &str,
-    cap: usize,
-    out: &mut BTreeSet<String>,
-) -> Result<()> {
-    for row in table
-        .range(prefix..)
-        .with_context(|| format!("range chunked tag names {prefix}"))?
-    {
-        let (key, _) = row.context("read chunked tag name")?;
-        let key = key.value();
-        if !key.starts_with(prefix) {
-            break;
-        }
-        let Some((tag, _chunk)) = key.split_once('\0') else {
-            continue;
-        };
-        if tag.starts_with(prefix) {
-            let _inserted = out.insert(tag.to_owned());
-        }
-        if out.len() >= cap {
-            break;
-        }
+fn chunk_count(bytes: &[u8]) -> Result<u64> {
+    match posting::serialized_cardinality(bytes) {
+        Some(count) => Ok(count),
+        None => Ok(posting::bitmap_decode(bytes)?.len()),
     }
-    Ok(())
+}
+
+fn amended_count(
+    chunks: &impl redb::ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+    delta: &posting::Delta,
+) -> Result<u64> {
+    let mut bitmap = read_chunk_bitmap(chunks, key)?;
+    bitmap -= &delta.del;
+    bitmap |= &delta.add;
+    Ok(bitmap.len())
 }
 
 fn exactly_one(children: impl IntoIterator<Item = BitmapCow>) -> RoaringBitmap {

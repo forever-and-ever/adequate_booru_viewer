@@ -152,34 +152,56 @@ fn absorption_is_query_visible_across_merge_replacement_and_retraction() -> Resu
     Ok(())
 }
 
+/// Rank the whole prefix before taking a page. Edits, withdrawals and
+/// compaction must agree even when one tag spans several posting chunks.
 #[test]
-fn tag_kind_hints_are_durable() -> Result<()> {
+fn suggestions_rank_the_complete_live_prefix() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let path = scratch.path().join("index.redb");
     let index = Index::forge(&path)?;
-    let idol = Tag::forge("idol").context("idol tag")?;
-    let mut post = post(7, 10, Rating::General, &["idol"])?;
-    post.tag_hints = vec![TagHint::new(idol.clone(), TagKind::Character)];
-    index.absorb(&[post])?;
-    assert_eq!(index.tag_kind(&idol)?, TagKind::Character);
-    assert_eq!(
-        index
-            .tag_suggestions("id", 1)?
-            .first()
-            .map(|suggestion| suggestion.kind),
-        Some(TagKind::Character)
-    );
+    let mut posts = (1..=410)
+        .map(|id| post(id, 1, Rating::General, &[&format!("s{id:03}")]))
+        .collect::<Result<Vec<_>>>()?;
+    let mut late = post(50_000, 1, Rating::General, &["summer"])?;
+    late.tag_hints = vec![TagHint::new(
+        Tag::forge("summer").context("tag")?,
+        TagKind::Meta,
+    )];
+    posts.push(late);
+    posts.push(post(70_000, 1, Rating::General, &["summer"])?);
+    index.absorb(&posts)?;
+    let winners = |index: &Index, prefix| {
+        let suggestions = index.tag_suggestions(prefix, 2)?;
+        Ok::<_, anyhow::Error>(
+            suggestions
+                .into_iter()
+                .map(|s| (s.tag, s.posts, s.kind))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let hot = [
+        ("summer".to_owned(), 2, TagKind::Meta),
+        ("s001".to_owned(), 1, TagKind::General),
+    ];
+    assert_eq!(winners(&index, "S")?, hot);
+    let _merged = index.merge_pending_facts(FactMergeBudget::STEADY)?;
+    assert_eq!(winners(&index, "s")?, hot);
+    assert_eq!(winners(&index, "sum")?, hot[..1]);
+    index.absorb(&[
+        post(50_000, 1, Rating::General, &["snow"])?,
+        post(70_000, 1, Rating::General, &["snow"])?,
+    ])?;
+    let cold = [
+        ("snow".to_owned(), 2, TagKind::General),
+        ("s001".to_owned(), 1, TagKind::General),
+    ];
+    assert_eq!(winners(&index, "s")?, cold);
+    assert_eq!(winners(&index, "su")?, []);
+    let _merged = index.merge_pending_facts(FactMergeBudget::STEADY)?;
+    assert_eq!(winners(&index, "s")?, cold);
+    assert_eq!(winners(&index, "su")?, []);
     drop(index);
-    let index = Index::forge(&path)?;
-    assert_eq!(index.tag_kind(&idol)?, TagKind::Character);
-    assert_eq!(
-        index
-            .tag_suggestions("id", 1)?
-            .first()
-            .map(|suggestion| suggestion.kind),
-        Some(TagKind::Character)
-    );
-    drop(index);
+    assert_eq!(winners(&Index::seal(&path)?, "s")?, cold);
     Ok(())
 }
 
@@ -576,5 +598,21 @@ fn early_snapshots_never_cache_merged_postings() -> Result<()> {
         ids(index.search(&rated, Sort::Newest, DateRange::default(), 10)?),
         [1]
     );
+    // The inverse race is just as important: after the merge, a newer
+    // search may populate a vault which an ongoing old read must not see.
+    let prior = index.snapshot("between merges")?;
+    index.absorb(&[post(2, 20, Rating::General, &["solo"])?])?;
+    let _merge = index.merge_pending_facts(FactMergeBudget::STEADY)?;
+    assert_eq!(
+        ids(index.search(&rated, Sort::Newest, DateRange::default(), 10)?),
+        [2, 1]
+    );
+    let old_posts = prior.open_table(POSTS)?;
+    let Some(Candidate::Finite(visible)) =
+        index.candidate_set(&prior, &rated, &old_posts, &favorites, Corpus::All)?
+    else {
+        bail!("expected a finite rating posting")
+    };
+    assert_eq!(visible.as_ref().iter().collect::<Vec<_>>(), [1]);
     Ok(())
 }
