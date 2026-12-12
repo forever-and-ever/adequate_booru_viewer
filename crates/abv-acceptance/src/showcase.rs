@@ -15,10 +15,7 @@ use abv_contract::{
 };
 use adequate_booru_viewer::{
     application_paths::{ApplicationPaths, PRODUCT, ViewerPaths as _},
-    date::DateRange,
-    filter_expression,
-    index::Index,
-    model,
+    census,
 };
 use egui_demo::Showcase;
 use egui_tester::{
@@ -492,20 +489,8 @@ fn shown(index: &Path) -> Result<HashSet<u32>> {
 
     let source = std::str::from_utf8(FILTER_LIBRARY).map_err(verdict)?;
     let library: Library = toml::from_str(source).map_err(verdict)?;
-    let index = Index::seal(index).map_err(verdict)?;
-    let search = |query: &model::Query, limit: usize| {
-        index
-            .search(query, model::Sort::Newest, DateRange::default(), limit)
-            .map_err(verdict)
-    };
-    let mut shown = HashSet::new();
-    for saved in library.folder.iter().flat_map(|folder| &folder.filter) {
-        let query = filter_expression::parse(&saved.query).map_err(verdict)?;
-        let candidates = search(&query, 0)?.candidates;
-        let hit = search(&query, usize::try_from(candidates).map_err(verdict)?)?;
-        shown.extend(hit.posts.iter().map(|post| post.id.0));
-    }
-    Ok(shown)
+    let filters = library.folder.iter().flat_map(|folder| &folder.filter);
+    census(index, filters.map(|saved| saved.query.as_str())).map_err(verdict)
 }
 
 fn verdict(error: impl Display) -> Error {

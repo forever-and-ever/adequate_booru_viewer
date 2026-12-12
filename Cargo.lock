@@ -12,6 +12,7 @@ dependencies = [
  "egui-demo",
  "egui-tester",
  "serde",
+ "serde_json",
  "toml",
 ]
 

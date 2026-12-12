@@ -6,11 +6,7 @@ use std::{
 };
 
 use abv_contract::{Completion, TagPush, TagRowAction, Target};
-use adequate_booru_viewer::{
-    index::Index,
-    media,
-    model::{Harvest, Kin, PostId, PostRecord, Rating, Tag, TagHint, TagKind},
-};
+use adequate_booru_viewer::{cache_filename, ingest};
 use egui_demo::Showcase;
 use egui_tester::{
     AppCommand, Application, ArtifactStem, Backend, Button, Condition, Drag, Error, Frame,
@@ -1032,79 +1028,45 @@ fn seed(testbed: &Testbed) -> Result<()> {
     reset_durable_state(testbed)?;
     let data =
         testbed.create_private_dir(format!("xdg/data/{}", abv_contract::product_directory()))?;
-    let index = Index::forge(&data.join("index.redb")).map_err(|error| Error::Verdict {
-        detail: format!("create acceptance index: {error:#}"),
-    })?;
-    let tags = ["blue_hair", "red_eyes", "1girl", "looking_at_viewer"]
+    let page = FIXTURE_POSTS
         .into_iter()
-        .map(|tag| {
-            Tag::forge(tag).ok_or_else(|| Error::Verdict {
-                detail: format!("invalid acceptance tag `{tag}`"),
-            })
+        .map(|(id, score, favs)| {
+            let [width, height] = if id == TAIL_POST {
+                LOUPE_SIZE
+            } else {
+                [640, 480]
+            };
+            let tags = if id == NEXT_POST {
+                "blue_hair red_eyes 1girl looking_at_viewer solo soft_focus"
+            } else {
+                "blue_hair red_eyes 1girl looking_at_viewer"
+            };
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "score": score,
+                "fav_count": favs,
+                "rating": "g",
+                "created_at": "2026-08-11T00:00:00Z",
+                "image_width": width,
+                "image_height": height,
+                "tag_string": tags,
+                "has_children": id == EFFECT_POST,
+                "preview_file_url": format!("https://example.test/reference-{id}.jpg"),
+                "file_url": (id == TAIL_POST).then(loupe_url)
+            }))
         })
-        .collect::<Result<Vec<_>>>()?;
-    let mut next_tags = tags.clone();
-    next_tags.push(Tag::forge("solo").ok_or_else(|| Error::Verdict {
-        detail: "invalid acceptance completion tag `solo`".to_owned(),
-    })?);
-    next_tags.push(Tag::forge("soft_focus").ok_or_else(|| Error::Verdict {
-        detail: "invalid acceptance completion tag `soft_focus`".to_owned(),
-    })?);
-    let hints = tags
-        .iter()
-        .cloned()
-        .map(|tag| TagHint::new(tag, TagKind::General))
-        .collect::<Vec<_>>();
-    let next_hints = next_tags
-        .iter()
-        .cloned()
-        .map(|tag| TagHint::new(tag, TagKind::General))
-        .collect::<Vec<_>>();
-    let harvests = FIXTURE_POSTS.map(|(id, score, favs)| {
-        let completion = id == NEXT_POST;
-        Harvest {
-            post: PostRecord {
-                id: PostId(id),
-                rating: Rating::General,
-                score,
-                favs,
-                width: if id == TAIL_POST { LOUPE_SIZE[0] } else { 640 },
-                height: if id == TAIL_POST { LOUPE_SIZE[1] } else { 480 },
-                created_at: "2026-08-11T00:00:00Z".to_owned(),
-                tags: if completion {
-                    next_tags.clone()
-                } else {
-                    tags.clone()
-                },
-                tag_hints: if completion {
-                    next_hints.clone()
-                } else {
-                    hints.clone()
-                },
-                preview_url: Some(format!("https://example.test/reference-{id}.jpg")),
-                thumb_360_url: None,
-                thumb_720_url: None,
-                large_url: None,
-                file_url: (id == TAIL_POST).then(loupe_url),
-            },
-            kin: Kin {
-                id: PostId(id),
-                parent: None,
-                has_children: id == EFFECT_POST,
-            },
-        }
-    });
-    index
-        .absorb_harvest(&harvests)
+        .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| Error::Verdict {
-            detail: format!("seed acceptance index: {error:#}"),
+            detail: format!("decode acceptance page: {error}"),
         })?;
-    let original = media::cache_path(Path::new(""), PostId(TAIL_POST), &loupe_url());
+    ingest(&data.join("index.redb"), page).map_err(|error| Error::Verdict {
+        detail: format!("seed acceptance index: {error:#}"),
+    })?;
+    let original = cache_filename(TAIL_POST, &loupe_url());
     let _original = testbed.write_private(
         format!(
-            "xdg/cache/{}/media/{}",
-            abv_contract::product_directory(),
-            original.display()
+            "xdg/cache/{}/media/{original}",
+            abv_contract::product_directory()
         ),
         LOUPE_ORIGINAL,
     )?;

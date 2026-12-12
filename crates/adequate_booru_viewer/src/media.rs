@@ -205,7 +205,12 @@ pub fn cached(root: &Path, id: PostId, url: &str) -> bool {
 }
 
 pub fn cache_path(root: &Path, id: PostId, url: &str) -> PathBuf {
-    root.join(format!("{}-{:016x}.{}", id.0, fnv1a(url), extension(url)))
+    root.join(cache_filename(id.0, url))
+}
+
+/// Cache leaf for one post and media variant.
+pub fn cache_filename(id: u32, url: &str) -> String {
+    format!("{id}-{:016x}.{}", fnv1a(url), extension(url))
 }
 
 fn decode(id: PostId, bytes: &[u8]) -> Result<RgbaBlade> {

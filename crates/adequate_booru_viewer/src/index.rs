@@ -6,7 +6,7 @@ use redb::{
 use roaring::RoaringBitmap;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     ops::Deref,
     path::Path,
     sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
@@ -490,6 +490,46 @@ impl Deref for Tenure {
     }
 }
 
+/// IDs shown by any of the saved Boolean expressions, without ranking, local
+/// favorites or family grouping. One sealed snapshot, one decode per match.
+pub fn census<'a>(
+    path: &Path,
+    expressions: impl IntoIterator<Item = &'a str>,
+) -> Result<HashSet<u32>> {
+    let index = Index::seal(path)?;
+    let tx = index.snapshot("begin filter census")?;
+    let posts = tx.open_table(POSTS).context("open posts")?;
+    let favorites = Arc::default();
+    let mut candidates = Vec::new();
+    for expression in expressions {
+        let query = crate::filter_expression::parse(expression)?;
+        let selection = index.candidate_set(&tx, &query, &posts, &favorites, Corpus::All)?;
+        candidates.push(
+            selection
+                .unwrap_or_else(|| Candidate::Cofinite(BitmapCow::Owned(RoaringBitmap::new()))),
+        );
+    }
+    let ids = match disjunction(candidates) {
+        Candidate::Finite(ids) => ids.into_owned(),
+        Candidate::Cofinite(excluded) => {
+            let mut ids = all_post_ids(&posts)?;
+            ids -= excluded.as_ref();
+            ids
+        }
+    };
+    let mut shown = HashSet::new();
+    for id in ids {
+        // Admission can change between crawls. Match search hydration, even
+        // for a row that still has postings under the former policy.
+        if let Some(row) = posts.get(u64::from(id)).context("read census post")?
+            && decode_record(row.value())?.indexable()
+        {
+            let _inserted = shown.insert(id);
+        }
+    }
+    Ok(shown)
+}
+
 impl Index {
     /// Open the index writable, creating and priming it as needed.
     pub fn forge(path: &Path) -> Result<Scribe> {
@@ -815,10 +855,6 @@ impl Index {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "the duplicated binary module does not see the retrieval benchmark's POSTS-only facade"
-    )]
     pub fn search(
         &self,
         query: &Query,
@@ -1475,10 +1511,6 @@ impl Index {
 }
 
 impl Scribe {
-    #[allow(
-        dead_code,
-        reason = "the duplicated binary module does not see the benchmark/test consumers of the library API"
-    )]
     pub fn absorb(&self, posts: &[PostRecord]) -> Result<()> {
         let posts = posts.iter().collect::<Vec<_>>();
         let tx = self.begin_quick_write("begin index write")?;

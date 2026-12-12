@@ -1,19 +1,13 @@
+use adequate_booru_viewer::DanbooruPost;
 use anyhow::{Context as _, Result};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::Deserialize;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    time::Duration,
-};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 use ureq::Agent;
 
 use crate::{
     configuration::DanbooruAccountConfig,
-    model::{
-        Harvest, Kin, PostId, PostRecord, Query, Rating, Sort, Tag, TagHint, TagKind,
-        narrow_post_id,
-    },
+    model::{Harvest, Kin, PostId, Query, Sort, Tag, narrow_post_id},
 };
 
 const POST_LIMIT: &str = "200";
@@ -261,7 +255,7 @@ impl DanbooruAccount {
             message: format!("fetch current post {id}: {err:#}"),
             harvest: None,
         })?;
-        let old_tag_string = current.tag_string.clone();
+        let old_tag_string = current.tag_string();
         let mut tags = old_tag_string
             .split_whitespace()
             .map(str::to_owned)
@@ -291,7 +285,7 @@ impl DanbooruAccount {
             .build()
             .send_form([
                 ("post[tag_string]", tag_string.as_str()),
-                ("post[old_tag_string]", old_tag_string.as_str()),
+                ("post[old_tag_string]", old_tag_string),
             ]);
         let (acknowledged, mutation_harvest, mutation_fault) = match mutation {
             Ok(mut response) if response.status().is_success() => {
@@ -448,68 +442,12 @@ struct DanbooruWikiPage {
 }
 
 #[derive(Debug, Deserialize)]
-struct DanbooruPost {
-    id: u64,
-    #[serde(default)]
-    parent_id: Option<u64>,
-    #[serde(default)]
-    has_children: bool,
-    #[serde(default)]
-    created_at: String,
-    #[serde(default)]
-    score: i32,
-    #[serde(default)]
-    fav_count: u32,
-    #[serde(default)]
-    image_width: u32,
-    #[serde(default)]
-    image_height: u32,
-    #[serde(default)]
-    rating: String,
-    #[serde(default)]
-    file_ext: String,
-    #[serde(default)]
-    tag_string: String,
-    #[serde(default)]
-    tag_string_general: String,
-    #[serde(default)]
-    tag_string_artist: String,
-    #[serde(default)]
-    tag_string_copyright: String,
-    #[serde(default)]
-    tag_string_character: String,
-    #[serde(default)]
-    tag_string_meta: String,
-    #[serde(default)]
-    preview_file_url: Option<String>,
-    #[serde(default)]
-    large_file_url: Option<String>,
-    #[serde(default)]
-    file_url: Option<String>,
-    #[serde(default)]
-    media_asset: Option<DanbooruMediaAsset>,
-}
-
-#[derive(Debug, Deserialize)]
 struct DanbooruKin {
     id: u64,
     #[serde(default)]
     parent_id: Option<u64>,
     #[serde(default)]
     has_children: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct DanbooruMediaAsset {
-    #[serde(default)]
-    variants: Vec<DanbooruVariant>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DanbooruVariant {
-    #[serde(rename = "type")]
-    kind: String,
-    url: String,
 }
 
 impl TagDefinition {
@@ -663,54 +601,6 @@ fn strip_dtext_tags(text: &str) -> String {
     rendered
 }
 
-impl TryFrom<DanbooruPost> for Harvest {
-    type Error = anyhow::Error;
-
-    fn try_from(post: DanbooruPost) -> Result<Self> {
-        let (tags, tag_hints) = tag_inventory(&post);
-        let variants = Variants::from(post.media_asset.as_ref());
-        let flash = post.file_ext.eq_ignore_ascii_case("swf");
-        let (preview_url, thumb_360_url, thumb_720_url, large_url, file_url) = if flash {
-            (None, None, None, None, None)
-        } else {
-            (
-                post.preview_file_url.or(variants.thumb_180),
-                variants.thumb_360,
-                variants.thumb_720,
-                post.large_file_url,
-                post.file_url,
-            )
-        };
-        let id = narrow_post_id(post.id)?;
-        let parent = post.parent_id.map(narrow_post_id).transpose()?;
-        let has_children = post.has_children;
-        let post = PostRecord {
-            id,
-            rating: Rating::parse(&post.rating),
-            score: post.score,
-            favs: post.fav_count,
-            width: post.image_width,
-            height: post.image_height,
-            created_at: post.created_at,
-            tags,
-            tag_hints,
-            preview_url,
-            thumb_360_url,
-            thumb_720_url,
-            large_url,
-            file_url,
-        };
-        Ok(Self {
-            post,
-            kin: Kin {
-                id,
-                parent,
-                has_children,
-            },
-        })
-    }
-}
-
 impl TryFrom<DanbooruKin> for Kin {
     type Error = anyhow::Error;
 
@@ -720,57 +610,6 @@ impl TryFrom<DanbooruKin> for Kin {
             parent: post.parent_id.map(narrow_post_id).transpose()?,
             has_children: post.has_children,
         })
-    }
-}
-
-fn tag_inventory(post: &DanbooruPost) -> (Vec<Tag>, Vec<TagHint>) {
-    let mut tags = BTreeSet::new();
-    let mut hints = BTreeMap::new();
-    for (kind, lane) in [
-        (TagKind::General, post.tag_string_general.as_str()),
-        (TagKind::Artist, post.tag_string_artist.as_str()),
-        (TagKind::Copyright, post.tag_string_copyright.as_str()),
-        (TagKind::Character, post.tag_string_character.as_str()),
-        (TagKind::Meta, post.tag_string_meta.as_str()),
-    ] {
-        for tag in lane.split_whitespace().filter_map(Tag::forge) {
-            let _inserted = tags.insert(tag.clone());
-            let _old = hints.insert(tag, kind);
-        }
-    }
-    for tag in post.tag_string.split_whitespace().filter_map(Tag::forge) {
-        let _inserted = tags.insert(tag.clone());
-        let _kind = hints.entry(tag).or_insert(TagKind::General);
-    }
-    let tag_hints = hints
-        .into_iter()
-        .map(|(tag, kind)| TagHint::new(tag, kind))
-        .collect();
-    (tags.into_iter().collect(), tag_hints)
-}
-
-#[derive(Default)]
-struct Variants {
-    thumb_180: Option<String>,
-    thumb_360: Option<String>,
-    thumb_720: Option<String>,
-}
-
-impl From<Option<&DanbooruMediaAsset>> for Variants {
-    fn from(asset: Option<&DanbooruMediaAsset>) -> Self {
-        let mut out = Self::default();
-        let Some(asset) = asset else {
-            return out;
-        };
-        for variant in &asset.variants {
-            match variant.kind.as_str() {
-                "180x180" => out.thumb_180 = Some(variant.url.clone()),
-                "360x360" => out.thumb_360 = Some(variant.url.clone()),
-                "720x720" => out.thumb_720 = Some(variant.url.clone()),
-                _ => {}
-            }
-        }
-        out
     }
 }
 
