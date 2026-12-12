@@ -80,6 +80,10 @@ query = "blue_eyes AND ~(closed_eyes OR /(^|_)covered_eyes$/)"
 precedence. Operators are uppercase, while tags and `rating:*` atoms are
 lowercase. Regexp atoms use `/pattern/`. An empty query matches everything.
 `XOR` retains ABV's selection-group meaning: exactly one operand must match.
+An unfinished group keeps its operator: `(OR)` is empty and `(OR solo)` has
+one child. Use `TAG":)"` for a tag that looks like syntax or `REGEX"end\\"`
+for a pattern ending in a literal backslash. Double a quote inside either
+quoted form.
 Older generated filter trees migrate atomically on load.
 
 the release-tested native coordinates are Linux/X11, Linux/Wayland, macOS on

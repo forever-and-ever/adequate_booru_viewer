@@ -673,6 +673,13 @@ mod tests {
         assert!(query.push_atom(&choice, tag("bikini")?, TagPolarity::Positive));
         assert!(query.push_atom(&choice, tag("nude")?, TagPolarity::Positive));
 
+        // Editing a second filter must not strand the whole library while
+        // a group is unfinished or a literal tag looks like syntax.
+        let mut draft = Query::default();
+        let either = draft.push_group(&[], BoolOp::Or).context("push OR")?;
+        let _empty = draft.push_group(&either, BoolOp::Xor).context("push XOR")?;
+        assert!(draft.push_atom(&either, tag(":)")?, TagPolarity::Negative));
+
         let library = FilterLibrary {
             unfiled: vec![SavedFilter::new(
                 FilterName::forge("beach").context("filter name")?,
@@ -682,7 +689,7 @@ mod tests {
                 name: "trips".to_owned(),
                 filters: vec![SavedFilter::new(
                     FilterName::forge("shore").context("filter name")?,
-                    query.clone(),
+                    draft,
                 )],
             }],
         };

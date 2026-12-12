@@ -1,6 +1,6 @@
 use std::fmt::{Display, Formatter};
 
-use crate::model::{BoolGroup, BoolOp, Query, QueryAtom, QueryExpr, TagPattern};
+use crate::model::{BoolGroup, BoolOp, Query, QueryAtom, QueryExpr, Tag, TagPattern};
 
 const OR_PRECEDENCE: u8 = 1;
 const XOR_PRECEDENCE: u8 = 2;
@@ -68,7 +68,7 @@ fn render_expr(expr: &QueryExpr) -> Result<Rendered, Fault> {
     let (negated, core) = expr.denote();
     let mut rendered = match core {
         QueryExpr::Atom { atom } => Rendered {
-            text: render_atom(atom),
+            text: render_atom(atom)?,
             precedence: ATOM_PRECEDENCE,
             group_op: None,
         },
@@ -90,16 +90,21 @@ fn render_expr(expr: &QueryExpr) -> Result<Rendered, Fault> {
 fn render_group(group: &BoolGroup) -> Result<Rendered, Fault> {
     let precedence = precedence(group.op);
     let mut children = group.children.iter();
-    let Some(first) = children.next() else {
-        return Err(Fault::structural(
-            "an empty Boolean group cannot be represented in a saved filter",
-        ));
-    };
-    if group.children.len() == 1 {
-        return render_expr(first);
+    if group.children.len() < 2 {
+        // An unfinished editor group has no infix operator. Preserve both
+        // its operator and its place in the tree, even around a single child.
+        let op = operator(group.op);
+        let text = match children.next() {
+            Some(child) => format!("({op} {})", render_expr(child)?.text),
+            None => format!("({op})"),
+        };
+        return Ok(Rendered {
+            text,
+            precedence: ATOM_PRECEDENCE,
+            group_op: None,
+        });
     }
     let mut rendered = Vec::with_capacity(group.children.len());
-    rendered.push(render_child(first, group.op)?);
     for child in children {
         rendered.push(render_child(child, group.op)?);
     }
@@ -112,8 +117,7 @@ fn render_group(group: &BoolGroup) -> Result<Rendered, Fault> {
 
 fn render_child(child: &QueryExpr, parent: BoolOp) -> Result<String, Fault> {
     let rendered = render_expr(child)?;
-    let parentheses = rendered.precedence < precedence(parent)
-        || parent == BoolOp::Xor && rendered.group_op == Some(BoolOp::Xor);
+    let parentheses = rendered.precedence < precedence(parent) || rendered.group_op == Some(parent);
     Ok(if parentheses {
         format!("({})", rendered.text)
     } else {
@@ -121,11 +125,37 @@ fn render_child(child: &QueryExpr, parent: BoolOp) -> Result<String, Fault> {
     })
 }
 
-fn render_atom(atom: &QueryAtom) -> String {
-    match atom {
-        QueryAtom::Pattern(pattern) => format!("/{}/", pattern.source().replace('/', "\\/")),
-        QueryAtom::Tag(_) | QueryAtom::Rating(_) => atom.term(),
-    }
+fn render_atom(atom: &QueryAtom) -> Result<String, Fault> {
+    let quote = |kind: &str, text: &str| format!("{kind}\"{}\"", text.replace('"', "\"\""));
+    Ok(match atom {
+        QueryAtom::Rating(_) => atom.term(),
+        QueryAtom::Pattern(pattern) => {
+            let text = pattern.source();
+            // A trailing backslash would consume the closing slash.
+            if text.ends_with('\\') {
+                quote("REGEX", text)
+            } else {
+                format!("/{}/", text.replace('/', "\\/"))
+            }
+        }
+        QueryAtom::Tag(tag) => {
+            let text = tag.as_str();
+            if text.is_empty() {
+                return Err(Fault::structural("empty tag"));
+            }
+            // Probe with a closing parenthesis: an unmatched '(' in a tag
+            // would otherwise swallow the delimiter of a surrounding group.
+            if text.starts_with(['(', '/'])
+                || text.starts_with("rating:")
+                || text.chars().any(char::is_uppercase)
+                || bare_end(&format!("{text})"), 0) != text.len()
+            {
+                quote("TAG", text)
+            } else {
+                text.to_owned()
+            }
+        }
+    })
 }
 
 const fn precedence(op: BoolOp) -> u8 {
@@ -234,7 +264,25 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Left => {
                 self.advance();
-                let expression = self.expression()?;
+                let op = match self.peek().kind {
+                    TokenKind::And => Some(BoolOp::And),
+                    TokenKind::Or => Some(BoolOp::Or),
+                    TokenKind::Xor => Some(BoolOp::Xor),
+                    _ => None,
+                };
+                let expression = if let Some(op) = op {
+                    self.advance();
+                    let children = if self.peek().kind == TokenKind::Right {
+                        Vec::new()
+                    } else {
+                        vec![self.expression()?]
+                    };
+                    QueryExpr::Group {
+                        group: BoolGroup { op, children },
+                    }
+                } else {
+                    self.expression()?
+                };
                 if !matches!(self.peek().kind, TokenKind::Right) {
                     return Err(self.fault("expected `)`"));
                 }
@@ -293,6 +341,21 @@ fn lex(source: &str) -> Result<Vec<Token>, Fault> {
                 cursor = end;
                 TokenKind::Atom(QueryAtom::Pattern(pattern))
             }
+            'T' if source[byte..].starts_with("TAG\"") => {
+                let (raw, end) = quoted(source, byte + 3)?;
+                cursor = end;
+                TokenKind::Atom(QueryAtom::Tag(
+                    Tag::forge(&raw).ok_or_else(|| Fault::at(source, byte, "empty tag"))?,
+                ))
+            }
+            'R' if source[byte..].starts_with("REGEX\"") => {
+                let (raw, end) = quoted(source, byte + 5)?;
+                cursor = end;
+                TokenKind::Atom(QueryAtom::Pattern(
+                    TagPattern::forge(&raw)
+                        .map_err(|error| Fault::at(source, byte, error.to_string()))?,
+                ))
+            }
             _ => {
                 let end = bare_end(source, cursor);
                 let raw = &source[cursor..end];
@@ -321,6 +384,18 @@ fn lex(source: &str) -> Result<Vec<Token>, Fault> {
         byte: source.len(),
     });
     Ok(tokens)
+}
+
+fn quoted(source: &str, quote: usize) -> Result<(String, usize), Fault> {
+    let mut cursor = quote + 1;
+    while let Some(offset) = source[cursor..].find('"') {
+        let end = cursor + offset;
+        if !source[end + 1..].starts_with('"') {
+            return Ok((source[quote + 1..end].replace("\"\"", "\""), end + 1));
+        }
+        cursor = end + 2;
+    }
+    Err(Fault::at(source, quote, "missing closing quote"))
 }
 
 fn bare_end(source: &str, start: usize) -> usize {
@@ -380,27 +455,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn boolean_language_round_trips_its_canonical_surface() -> Result<(), Fault> {
-        let source = "solo AND ~(blue_eyes OR /(^|_)eyes$/) XOR pokemon_(creature)";
-        let query = parse(source)?;
-        assert_eq!(render(&query)?, source);
-        assert_eq!(parse(&render(&query)?)?, query);
-        Ok(())
-    }
-
-    #[test]
-    fn operators_have_boolean_precedence_and_lowercase_names_remain_tags() -> Result<(), Fault> {
-        let query = parse("and OR a AND b XOR c")?;
-        assert_eq!(render(&query)?, "and OR a AND b XOR c");
-        assert!(parse("a b").is_err());
-        assert!(parse("A AND b").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn nested_exactly_one_groups_keep_their_boundary() -> Result<(), Fault> {
-        let query = parse("(a XOR b) XOR c")?;
-        assert_eq!(render(&query)?, "(a XOR b) XOR c");
+    fn expressions_round_trip_without_reassociating_exactly_one() -> Result<(), Fault> {
+        for source in [
+            "solo AND ~(blue_eyes OR /(^|_)eyes$/) XOR pokemon_(creature)",
+            "and OR a AND b XOR c",
+            "(a XOR b) XOR c",
+            r#"(AND ~TAG"rating:g" OR (OR)) XOR REGEX"end\\""#,
+        ] {
+            let query = parse(source)?;
+            assert_eq!(render(&query)?, source);
+            assert_eq!(parse(&render(&query)?)?, query);
+        }
+        for invalid in ["a b", "A AND b", "(OR a b)", "TAG\"unclosed"] {
+            assert!(parse(invalid).is_err());
+        }
         Ok(())
     }
 }

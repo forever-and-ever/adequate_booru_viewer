@@ -260,9 +260,7 @@ impl Trail {
     }
 }
 
-/// A stored query: its filter-expression text, or its tree where the text
-/// cannot say it, as of an empty group the user has yet to fill. Text alone
-/// would fail every later save of the session state.
+/// Read both expression text and the tree form retained in older session ledgers.
 mod stored_query {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
