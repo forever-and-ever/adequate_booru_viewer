@@ -740,11 +740,17 @@ fn keyboard_contract(harness: &Harness<'_>) -> Result<()> {
             }
         })?;
     for _ in 0..4 {
-        let (_, y) = story.anchor(&rail_target)?.center();
-        if (20..=screen_bottom).contains(&y) {
-            break;
-        }
-        let ticks = if y > screen_bottom { 10 } else { -10 };
+        // The rail follows the focused header. A clipped rail has no Target
+        // until we scroll the inspector down to it.
+        let ticks = match story
+            .frame()?
+            .anchor(&rail_target)
+            .map(|rail| rail.center().1)
+        {
+            Some(y) if (20..=screen_bottom).contains(&y) => break,
+            Some(y) if y < 20 => -10,
+            _ => 10,
+        };
         let _scrolled = story.scroll(wheel_point, ticks)?.next_frame()?;
     }
     let settled = story.wait_stable(
